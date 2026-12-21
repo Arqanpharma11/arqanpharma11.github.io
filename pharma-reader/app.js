@@ -315,13 +315,6 @@ function wireUi() {
   $('#licCodeCopy').addEventListener('click', copyLicCode);
   $('#pcAddrSave').addEventListener('click', savePcAddrFromInput);
   $('#pcAddrInput').addEventListener('blur', () => renderPcAddr());
-  $('#pcSheetClose').addEventListener('click', () => $('#pcSheet').classList.add('hidden'));
-  $('#pcSheet').addEventListener('click', (e) => { if (e.target.id === 'pcSheet') $('#pcSheet').classList.add('hidden'); });
-  $('#pcOpenBtn').addEventListener('click', openPcAddr);
-  $('#pcCopyBtn').addEventListener('click', async () => {
-    $('#pcSheet').classList.add('hidden');
-    await copyForSystem();
-  });
   $('#itemsImportBtn').addEventListener('click', () => $('#itemsFile').click());
   $('#itemsFile').addEventListener('change', (e) => {
     const file = e.target.files && e.target.files[0];
@@ -2408,7 +2401,7 @@ async function copyForSystem() {
     if (!state.rows.length) { showToast('لا توجد سطور'); return; }
     if (savedPcAddr() && sendToPcViaPopup(activeInvoice())) return;
     showToast('مفيش عنوان كمبيوتر — اكتبه في الإعدادات');
-    showPcSheet();
+    showPcAddrCard();
     return;
   }
   if (!state.rows.length) { showToast('لا توجد سطور للنسخ'); return; }
@@ -2655,9 +2648,19 @@ function savePcAddr(addr) {
   try { localStorage.setItem(PC_ADDR_KEY, addr); } catch {}
 }
 
-/** Accepts 10.79.28.199:8787, with or without http://, slash or path. */
+/**
+ * Accepts 10.79.28.199:8787 however it comes off an Arabic keyboard: Arabic
+ * digits, Persian digits, Arabic commas, thin spaces and zero-width marks are
+ * all mapped or dropped before parsing. Only what still cannot parse is refused.
+ */
 function normalizePcAddr(raw) {
-  let s = String(raw || '').trim().replace(/\s+/g, '');
+  let s = String(raw || '');
+  s = s.replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660));
+  s = s.replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0));
+  // «10.79.28.199، 8787» is a port separator typed on an Arabic keyboard
+  s = s.replace(/([0-9])\s*[،,]\s*([0-9])/g, '$1:$2');
+  s = s.replace(/([0-9])\s+([0-9]{2,5})\s*$/g, '$1:$2');
+  s = s.replace(/[^0-9A-Za-z.:/_-]/g, '');
   if (!s) return '';
   if (!/^https?:\/\//i.test(s)) s = `http://${s}`;
   let u;
@@ -2668,14 +2671,14 @@ function normalizePcAddr(raw) {
   return u.href;
 }
 
-function pcAddrLine(text, kind = '') {
+function pcAddrLine(text, kind = '', echo = '') {
   const el = $('#pcAddrLine');
   if (el) {
     el.textContent = text || '';
     el.classList.toggle('err', kind === 'err');
   }
-  const sheetLine = $('#pcSheetLine');
-  if (sheetLine) sheetLine.textContent = text || '';
+  const raw = $('#pcAddrEcho');
+  if (raw) raw.textContent = echo || '';
 }
 
 function renderPcAddr() {
@@ -2683,19 +2686,21 @@ function renderPcAddr() {
   if (!input) return;
   const saved = savedPcAddr();
   if (document.activeElement !== input) input.value = saved ? saved.replace(/^https?:\/\//, '').replace(/\/$/, '') : '';
-  pcAddrLine(saved ? `العنوان المحفوظ: ${saved}` : 'مفيش عنوان محفوظ — الفاتورة تروح للكمبيوتر بعد ما تكتبه');
+  pcAddrLine(saved ? `العنوان المحفوظ: \u200E${saved}\u200E` : 'مفيش عنوان محفوظ — الفاتورة تروح للكمبيوتر بعد ما تكتبه');
 }
 
 function savePcAddrFromInput() {
-  const raw = ($('#pcAddrInput').value || '').trim() || ($('#pcAddr').value || '').trim();
+  const raw = ($('#pcAddrInput').value || '').trim();
   const url = normalizePcAddr(raw);
   if (!url) {
-    pcAddrLine('العنوان مش مفهوم — اكتبه زي 192.168.1.5:8787', 'err');
+    pcAddrLine('العنوان مش مفهوم — لازم يكون زي 192.168.1.5:8787', 'err', raw);
     return '';
   }
   savePcAddr(url);
   renderPcAddr();
-  pcAddrLine(`اتحفظ: ${url}`);
+  // a URL inside an Arabic sentence scrambles without left-to-right marks
+  const lrm = '\u200E';
+  pcAddrLine(`اتحفظ: ${lrm}${url}${lrm}`);
   return url;
 }
 
@@ -2753,19 +2758,17 @@ function sendToPcViaPopup(inv) {
   return true;
 }
 
-/* The copy button is honest about where the text went. */
-function showPcSheet() {
-  const sheet = $('#pcSheet');
+/* One place to type the address, and it is in settings. */
+function showPcAddrCard() {
+  const sheet = $('#settingsSheet');
   if (!sheet) return;
-  $('#pcAddr').value = savedPcAddr().replace(/^https?:\/\//, '').replace(/\/$/, '');
-  $('#pcSheetLine').textContent = '';
   sheet.classList.remove('hidden');
+  renderSettings();
+  const input = $('#pcAddrInput');
+  if (input) { input.focus(); input.select(); }
 }
 
-function openPcAddr() {
-  if (!savePcAddrFromInput()) return;
-  $('#pcSheet').classList.add('hidden');
-}
+
 
 /** Rows only, comma-delimited: the watcher pastes every line it reads. */
 function pcCsv(inv) {
