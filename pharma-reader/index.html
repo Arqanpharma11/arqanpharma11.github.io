@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0E7C66">
+<title>فارما ريدر — قراءة فواتير الأدوية</title>
+<link rel="stylesheet" href="theme.css">
+</head>
+<body>
+
+<!-- ============ license gate ============ -->
+<section id="gate" class="gate">
+  <div class="gate-card">
+    <div class="gate-mark">ف</div>
+    <h1 id="gateTitle">تفعيل النسخة</h1>
+    <p id="gateBody" class="muted">الصق كود الترخيص الذي وصلك من الموزّع لتفعيل التطبيق على هذا الجهاز.</p>
+
+    <label class="field-label" for="licenseInput">كود الترخيص</label>
+    <textarea id="licenseInput" class="code-input" rows="3" dir="ltr"
+      placeholder="PR1.eyJ2IjoxLCJwaGFybWFjeSI6..." spellcheck="false"></textarea>
+    <div id="gateError" class="gate-error hidden"></div>
+
+    <button id="activateBtn" class="btn btn-primary btn-block">تفعيل</button>
+    <button id="gateExportBtn" class="btn btn-ghost btn-block hidden">تصدير بياناتي الحالية</button>
+    <p class="tiny muted" id="gateHint">الكود يعمل بدون إنترنت ويُخزَّن على هذا الجهاز فقط.</p>
+  </div>
+</section>
+
+<!-- ============ app ============ -->
+<div id="app" class="app hidden">
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark">ف</span><span>فارما ريدر</span></div>
+    <button id="licChip" class="lic-chip" title="حالة الترخيص"></button>
+  </header>
+
+  <main id="main">
+
+    <!-- step 1: add invoices -->
+    <section class="step" data-step="1">
+      <h2 class="step-title">الفواتير</h2>
+      <p class="step-sub">صوّر الفاتورة كاملة، والإضاءة من فوق. كل ما كانت الصورة أوضح، القراءة تطلع أدق.</p>
+
+      <button id="addBtn" class="add-card">
+        <span class="add-icon">＋</span>
+        <span class="add-text">
+          <strong>أضف صورة فاتورة</strong>
+          <small>تصوير بالكاميرا أو اختيار من المعرض</small>
+        </span>
+      </button>
+      <input id="fileInput" type="file" accept="image/*" multiple hidden>
+
+      <div id="invoiceList" class="invoice-list"></div>
+
+      <div class="spacer"></div>
+      <button id="readBtn" class="btn btn-primary btn-block" disabled>ابدأ القراءة</button>
+      <p class="tiny muted center" id="addHint">لا توجد صور بعد</p>
+    </section>
+
+    <!-- step 2: reading -->
+    <section class="step" data-step="2">
+      <h2 class="step-title">جارٍ القراءة</h2>
+      <p class="step-sub" id="readSub">يتم تحليل كل صورة على هذا الجهاز. لا تُرفع أي صورة لأي سيرفر.</p>
+      <div class="progress-wrap"><div class="progress"><div id="progressBar" class="progress-bar"></div></div>
+        <div class="progress-label" id="progressLabel">٠٪</div></div>
+      <div id="readList" class="read-list"></div>
+      <div class="spacer"></div>
+      <button id="toReviewBtn" class="btn btn-primary btn-block hidden">إلى المراجعة</button>
+    </section>
+
+    <!-- step 3: review -->
+    <section class="step" data-step="3">
+      <div class="review-summary" id="reviewSummary">
+        <div class="sum-block">
+          <span class="sum-label">مجموع السطور</span>
+          <span class="sum-value" id="sumLines">0.00</span>
+        </div>
+        <div class="sum-block">
+          <span class="sum-label">إجمالي الفاتورة</span>
+          <input id="invoiceTotal" class="sum-input" inputmode="decimal" placeholder="0.00">
+        </div>
+        <div class="sum-delta" id="sumDelta">—</div>
+      </div>
+
+      <div class="review-tools">
+        <span id="reviewCount" class="tiny muted">٠ سطر</span>
+        <button id="expandAllBtn" class="link-btn">إظهار كل الحقول</button>
+      </div>
+
+      <div id="rowsList" class="rows-list"></div>
+
+      <button id="addRowBtn" class="btn btn-ghost btn-block">＋ إضافة سطر يدوي</button>
+      <div class="spacer"></div>
+      <button id="toExportBtn" class="btn btn-primary btn-block">إلى التصدير</button>
+    </section>
+
+    <!-- step 4: export -->
+    <section class="step" data-step="4">
+      <h2 class="step-title">التصدير</h2>
+      <p class="step-sub">اختار الأعمدة اللي محتاجها، ونزّل الملف.</p>
+
+      <div class="card">
+        <div class="card-title">الأعمدة</div>
+        <div id="columnPicker" class="chips"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">الصيغة</div>
+        <div class="seg" id="formatSeg">
+          <button data-format="csv" class="seg-btn active">CSV</button>
+          <button data-format="json" class="seg-btn">JSON</button>
+        </div>
+        <label class="field-label mt" for="delimiter">الفاصل</label>
+        <select id="delimiter" class="select">
+          <option value=",">فاصلة ,</option>
+          <option value=";">فاصلة منقوطة ;</option>
+          <option value="\t">تاب</option>
+        </select>
+      </div>
+
+      <div class="card">
+        <div class="card-title">ملخص</div>
+        <div class="kv"><span>عدد السطور</span><strong id="expRows">0</strong></div>
+        <div class="kv"><span>مجموع السطور</span><strong id="expTotal">0.00</strong></div>
+        <div class="kv"><span>سطور تحتاج مراجعة</span><strong id="expReview">0</strong></div>
+      </div>
+
+      <div class="spacer"></div>
+      <button id="downloadBtn" class="btn btn-primary btn-block">تنزيل الملف</button>
+      <button id="resetBtn" class="btn btn-ghost btn-block">فاتورة جديدة</button>
+    </section>
+
+  </main>
+
+  <nav class="tabbar">
+    <button class="tab active" data-goto="1"><span class="tab-ico">📄</span><span>الفواتير</span></button>
+    <button class="tab" data-goto="2"><span class="tab-ico">⚡</span><span>القراءة</span></button>
+    <button class="tab" data-goto="3"><span class="tab-ico">✓</span><span>المراجعة</span></button>
+    <button class="tab" data-goto="4"><span class="tab-ico">⤓</span><span>التصدير</span></button>
+  </nav>
+</div>
+
+<script src="vendor/tesseract.min.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
