@@ -569,3 +569,6 @@ main { padding: 16px 16px 24px; max-width: 620px; margin: 0 auto; }
 
 /* ================= clipboard ================= */
 .tools-right { display: flex; align-items: center; gap: 14px; }
+
+.decision-banner.bad { background: var(--red-bg); color: var(--red); }
+.bad-text { color: var(--red); }

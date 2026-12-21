@@ -5,7 +5,7 @@ import { extractWithGemini, DEFAULT_MODEL } from './engine/ocr/gemini.js';
 import * as Lic from './license.js';
 import * as Store from './store.js';
 import * as Watch from './watch.js';
-import { pdfToPages, pdfSupported } from './pdfpages.js';
+import { openPdf, releaseCanvas, pdfSupported } from './pdfpages.js';
 import { classifyRow, isReconciled, LIMITS } from './decide.js';
 import { createScanner, cameraAvailable } from './scanner.js';
 import * as Save from './save.js';
@@ -719,7 +719,9 @@ function renderInvoices() {
     const thumb = im.kind === 'pdf'
       ? '<div class="invoice-thumb doc-thumb">PDF</div>'
       : `<img class="invoice-thumb" src="${im.url}" alt="">`;
-    const extra = im.kind === 'pdf' && im.pages ? ` · ${im.pages} صفحة` : '';
+    const extra = im.kind === 'pdf' && im.pages
+      ? ` · ${im.pages} صفحة${im.skipped ? ` — ${im.skipped} مش مقروءة` : ''}`
+      : '';
     return `
     <div class="invoice-item" data-id="${im.id}">
       ${thumb}
@@ -850,19 +852,36 @@ async function readImageEntry(im) {
   im.note = '';
   renderRead();
   try {
-    const sources = [];
+    let added = 0;
     if (im.kind === 'pdf') {
       if (!pdfSupported()) throw new Error('pdfjs_missing');
-      const pages = await pdfToPages(im.file);
-      im.pages = pages.length;
-      for (const pg of pages) sources.push({ src: pg.canvas, page: pg.page, pages: pg.pages, name: im.name });
-      if (!sources.length) throw new Error('empty_pdf');
+      const pdf = await openPdf(im.file);
+      // the real page count, not the number of pages we are going to read
+      im.pages = pdf.numPages;
+      im.pagesRead = 0;
+      im.skipped = Math.max(0, pdf.numPages - Math.min(pdf.numPages, pdf.maxPages));
+      try {
+        const last = Math.min(pdf.numPages, pdf.maxPages);
+        if (!last) throw new Error('empty_pdf');
+        for (let n = 1; n <= last; n++) {
+          // one page in memory at a time: render, read, release
+          const canvas = await pdf.renderPage(n);
+          try {
+            added += await readSource({ src: canvas, page: n, pages: pdf.numPages, name: im.name }, im);
+          } finally {
+            releaseCanvas(canvas);
+          }
+          im.pagesRead = n;
+          renderRead();
+          renderRows();
+          updateTotals();
+        }
+      } finally {
+        pdf.destroy();
+      }
+      if (im.skipped) im.note = `اتقرأ ${im.pagesRead} من ${im.pages} صفحة`;
     } else {
-      sources.push({ src: im.file, page: 0, pages: 0, name: im.name });
-    }
-    let added = 0;
-    for (const source of sources) {
-      added += await readSource(source, im);
+      added += await readSource({ src: im.file, page: 0, pages: 0, name: im.name }, im);
       renderRead();
       renderRows();
       updateTotals();
@@ -879,6 +898,7 @@ async function readImageEntry(im) {
         : 'تعذّرت القراءة';
   }
   renderRead();
+  renderInvoices();
   persist();
 }
 
@@ -1119,6 +1139,7 @@ function renderRows() {
     list.innerHTML = `<div class="card"><div class="kv"><span>لا توجد سطور بعد — اقرأ فاتورة أو أضف سطر يدوي.</span></div></div>`;
     $('#reviewCount').textContent = '٠ سطر';
     renderDecisionBanner(0, 0);
+    renderTruncation();
     return;
   }
 
@@ -1153,6 +1174,7 @@ function renderRows() {
 
   $('#reviewCount').textContent = `${state.rows.length} سطر${exceptions.length ? ` · ${exceptions.length} للمراجعة` : ' · كلها مقبولة'}`;
   renderDecisionBanner(exceptions.length, state.rows.length);
+  renderTruncation();
   updateTotals();
 }
 
@@ -1213,7 +1235,10 @@ function updateTotals() {
       delta.textContent = 'إجمالي الفاتورة لا يكون سالبًا';
     } else {
       const diff = sum - printed;
-      if (Math.abs(diff) < 0.02) {
+      if (Math.abs(diff) < 0.02 && skippedPages() > 0) {
+        delta.className = 'sum-delta bad';
+        delta.textContent = 'مطابق للسطور المقروءة بس — الفاتورة ناقصة صفحة أو أكتر';
+      } else if (Math.abs(diff) < 0.02) {
         delta.className = 'sum-delta ok';
         delta.textContent = 'المجموع مطابق لإجمالي الفاتورة ✓';
       } else {
@@ -1227,7 +1252,7 @@ function updateTotals() {
   // on the paper. Incomplete lines can never reconcile, however close they look.
   const exceptions = state.rows.filter((r) => !r.auto).length;
   state.reconciled = isReconciled(sum, state.invoiceTotal, {
-    complete: incomplete === 0 && state.rows.length > 0,
+    complete: incomplete === 0 && state.rows.length > 0 && skippedPages() === 0,
     rowCount: state.rows.length,
   });
   const chip = $('#reconChip');
@@ -1240,9 +1265,37 @@ function updateTotals() {
   $('#expReview').textContent = exceptions;
   const expRecon = $('#expRecon');
   if (expRecon) {
-    expRecon.textContent = state.reconciled ? 'مطابق ✓' : (incomplete > 0 ? 'غير مكتمل' : 'غير مطابق');
+    expRecon.textContent = state.reconciled ? 'مطابق ✓'
+      : (skippedPages() > 0 ? 'الفاتورة ناقصة' : incomplete > 0 ? 'غير مكتمل' : 'غير مطابق');
     expRecon.className = state.reconciled ? 'ok-text' : '';
   }
+  const expPages = $('#expPages');
+  if (expPages) {
+    const missing = skippedPages();
+    expPages.textContent = missing ? `${missing} صفحة مش مقروءة` : '—';
+    expPages.className = missing ? 'bad-text' : '';
+  }
+}
+
+/** Pages of a PDF that the cap left out. Never hidden, never rounded away. */
+function skippedPages() {
+  return state.images.reduce((n, im) => n + (im.kind === 'pdf' ? (im.skipped || 0) : 0), 0);
+}
+
+function renderTruncation() {
+  const el = $('#truncBanner');
+  if (!el) return;
+  const missing = skippedPages();
+  if (!missing) {
+    el.className = 'decision-banner hidden';
+    el.innerHTML = '';
+    return;
+  }
+  const total = state.images.filter((im) => im.kind === 'pdf').reduce((n, im) => n + (im.pages || 0), 0);
+  const read = Math.max(0, total - missing);
+  el.className = 'decision-banner bad';
+  el.innerHTML = `<strong>الفاتورة ناقصة — اتقرت ${read} من ${total} صفحة</strong>
+    <span>${missing} صفحة زيادة من الملف مش داخلة الحساب. الفاتورة مش هتتقفل كمطابقة، فإما تقسم الملف أو تراجعها بنفسك.</span>`;
 }
 
 function onFieldInput(e) {
@@ -1353,6 +1406,7 @@ function buildJson() {
     pharmacy: state.license?.payload?.pharmacy || null,
     invoiceTotal: state.invoiceTotal || null,
     reconciled: !!state.reconciled,
+    pagesSkipped: skippedPages(),
     sumOfLines: state.rows.reduce((s, r) => s + lineTotal(r), 0),
     rows: state.rows.map((r) => {
       const o = {};
