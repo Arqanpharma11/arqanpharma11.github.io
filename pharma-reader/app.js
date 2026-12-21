@@ -290,6 +290,7 @@ function rowFromStructured(fields) {
   return {
     id: uid(),
     fields: out,
+    printedTotal: typeof fields.printedTotal === 'number' ? fields.printedTotal : null,
     needsReview: reviewFields.length > 0,
     reviewFields,
     catalog: state.catalog ? state.catalog.suggest(out.name.value, { code: out.code.value || null }) : null,
@@ -553,6 +554,7 @@ function normalizeStoredRow(row) {
   return {
     id: row.id || uid(),
     fields,
+    printedTotal: typeof row.printedTotal === 'number' ? row.printedTotal : null,
     needsReview: !!row.needsReview,
     reviewFields: Array.isArray(row.reviewFields) ? row.reviewFields : [],
     catalog: row.catalog || null,
@@ -659,8 +661,10 @@ function evaluateRow(row) {
   if (!isFinite(q) || q < LIMITS.qty[0] || q > LIMITS.qty[1]) problems.push('qty');
   if (!isFinite(p) || p < LIMITS.price[0] || p > LIMITS.price[1]) problems.push('price');
   if (!isFinite(d) || d < LIMITS.discount[0] || d > LIMITS.discount[1]) problems.push('discount');
-  const amount = problems.length ? 0 : q * p * (1 - d / 100);
-  return { amount, valid: problems.length === 0 && amount <= LIMITS.totalCap, problems };
+  const printed = Number(row.printedTotal);
+  const hasPrinted = isFinite(printed) && printed > 0 && printed <= LIMITS.totalCap;
+  const amount = problems.length ? 0 : (hasPrinted ? printed : q * p * (1 - d / 100));
+  return { amount, valid: problems.length === 0 && amount <= LIMITS.totalCap, problems, hasPrinted };
 }
 
 function lineTotal(row) {

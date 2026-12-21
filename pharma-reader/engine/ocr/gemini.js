@@ -16,19 +16,17 @@ export const MODEL_FALLBACKS = ['gemini-3.1-flash-lite', 'gemini-flash-latest', 
 export const DEFAULT_MODEL = MODEL_FALLBACKS[0];
 export const ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models';
 
-const PROMPT = `You are reading a photograph of an Arabic pharmaceutical invoice from an Egyptian distributor.
-Return every product line you can see, in the order printed.
+const PROMPT = `أنت تقرأ صورة فاتورة من موزع أدوية مصري. أعمدة الجدول من اليمين لليسار عادة: الشركة، الصنف، الكمية، السعر، الخصم، الإجمالي.
+اقرأ كل سطر منتج في الفاتورة بنفس الترتيب المطبوع.
 
-Rules:
-- Read Arabic text as Arabic. Do not translate the Arabic name into the English field.
-- name_ar is the product name exactly as printed, including strength and form.
-- name_en is the international/English product name if the invoice shows one, otherwise "".
-- quantity, unit_price, discount_percent, bonus are numbers. Use 0 for bonus when none.
-- discount_percent is a percentage number (10 means 10%). If the invoice prints a discount amount instead, convert it to a percentage of the line value.
-- expiry must be MM/YYYY. If the invoice prints a full date, use its month and year.
-- code and batch are the printed codes, exactly, without spaces.
-- Skip header rows, totals rows and anything that is not a product.
-- If a value is not visible, use "" for text and 0 for numbers. Never invent values.`;
+قواعد:
+- الخصم في هذه الفواتير نسبة مئوية. اقرأه من عمود الخصم واكتبه في discount_percent (5 يعني 5%). لو السطر بدون خصم اكتب 0.
+- الإجمالي المطبوع في آخر السطر اكتبه في line_total كما هو بالضبط. لو مش مطبوع اكتب 0. لا تحسبه أنت.
+- الكمية في quantity والسعر في unit_price كما هما مطبوعين.
+- name_ar: اسم الصنف المطبوع فقط. امسح أي كتابة بخط اليد، وأي سعر أو ملاحظة أو رقم مكتوب بالقلم، ومتضمش أي رقم مش من عمود الصنف.
+- لو في عمود صلاحية أو تشغيلة اقرأهم في expiry و batch، ولو مش موجودين سيبهم "".
+- لا تخترع أي قيمة أبدًا. لو الحقل مش واضح سيب "" للأسماء و 0 للأرقام.
+- تجاهل الترويسة وصفوف الإجماليات والضريبة وخصم الفاتورة.`;
 
 export const RESPONSE_SCHEMA = {
   type: 'object',
@@ -45,11 +43,14 @@ export const RESPONSE_SCHEMA = {
           unit: { type: 'string' },
           unit_price: { type: 'number' },
           discount_percent: { type: 'number' },
+          line_total: { type: 'number' },
           bonus: { type: 'number' },
           batch: { type: 'string' },
           expiry: { type: 'string' },
         },
-        required: ['name_ar'],
+        // Required, not optional: an optional field is a field the model skips,
+        // and a skipped discount column is how a whole invoice came out wrong.
+        required: ['name_ar', 'quantity', 'unit_price', 'discount_percent', 'line_total'],
       },
     },
     invoice_total: { type: 'number' },
@@ -98,8 +99,21 @@ export function validateLine(raw) {
   if (qty === null) problems.push('bad_quantity');
   const price = num(raw?.unit_price, 0.01, 1000000);
   if (price === null) problems.push('bad_price');
-  const disc = raw?.discount_percent === undefined || raw?.discount_percent === null
+  let disc = raw?.discount_percent === undefined || raw?.discount_percent === null
     ? 0 : num(raw.discount_percent, 0, 100);
+
+  // The printed line total is ground truth: the paper already did the
+  // arithmetic. When it disagrees with qty x price x (1 - discount), the total
+  // wins and the discount is back-solved from it, because a misread percentage
+  // is the common failure and a wrong total is what the pharmacist notices.
+  const printed = num(raw?.line_total, 0.01, 1000000000);
+  if (printed !== null && qty !== null && price !== null && qty * price > 0) {
+    const calc = qty * price * (1 - (disc ?? 0) / 100);
+    if (disc === null || Math.abs(calc - printed) > 0.02) {
+      const pct = Math.round((1 - printed / (qty * price)) * 1000) / 10;
+      if (pct >= 0 && pct <= 100) disc = pct;
+    }
+  }
   if (disc === null) problems.push('bad_discount');
   const bonus = raw?.bonus === undefined || raw?.bonus === null ? 0 : num(raw.bonus, 0, 999);
   if (bonus === null) problems.push('bad_bonus');
@@ -125,6 +139,9 @@ export function validateLine(raw) {
       batch: { value: clean(raw?.batch), confidence, flags: [] },
       expiry: { value: expiry || clean(raw?.expiry), confidence: expiry ? 0.95 : 0.4, flags: expiry ? [] : ['unparsed_expiry'] },
     },
+    // Kept beside the fields, not as one: it is the paper's number, not an
+    // editable column, and the running total prefers it over our arithmetic.
+    printedTotal: printed === null ? null : printed,
   };
 }
 
@@ -211,7 +228,7 @@ export async function extractWithGemini({ file, apiKey, model = DEFAULT_MODEL, f
   for (const raw of parsed.lines) {
     const v = validateLine(raw);
     if (!v.ok) invalid++;
-    rows.push(v.row);
+    rows.push({ ...v.row, printedTotal: v.printedTotal });
   }
   return {
     rows,
