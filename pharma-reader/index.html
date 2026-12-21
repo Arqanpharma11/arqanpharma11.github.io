@@ -109,10 +109,12 @@
       <div class="review-tools">
         <span id="reviewCount" class="tiny muted">٠ سطر</span>
         <div class="tools-right">
+          <button id="mapFilter" class="link-btn">غير مرتبط</button>
           <button id="copyBtnReview" class="link-btn">نسخ للسيستم</button>
           <button id="expandAllBtn" class="link-btn">إظهار كل الحقول</button>
         </div>
       </div>
+      <div class="map-count" id="mapCount"></div>
 
       <div id="rowsList" class="rows-list"></div>
 
@@ -234,6 +236,31 @@
       <p class="tiny muted" style="margin:8px 0 0">
         كل فاتورة ملف لوحدها باسم اليوم والمورد، ومن غير ما يكتب فوق ملف قديم.
       </p>
+    </div>
+
+    <div class="set-card" id="itemsCard">
+      <div class="set-head">
+        <div>
+          <div class="set-title">أصناف الصيدلية</div>
+          <div class="set-sub" id="mapStats">مفيش أصناف بعد</div>
+        </div>
+        <button id="itemsImportBtn" class="link-btn">استيراد CSV</button>
+      </div>
+      <div class="set-row">
+        <span class="tiny muted">نقل الربط لجهاز أو فرع تاني</span>
+        <button id="mapExportBtn" class="link-btn">تصدير</button>
+      </div>
+      <div class="set-row">
+        <span class="tiny muted">ملف ربط جاهز (JSON)</span>
+        <button id="mapImportBtn" class="link-btn">استيراد</button>
+      </div>
+      <div class="progress" style="margin-top:10px"><div id="itemsProgress" class="progress-bar" style="width:0%"></div></div>
+      <div class="set-line" id="itemsLine"></div>
+      <p class="tiny muted" style="margin:8px 0 0">
+        ملف من برنامج الصيدلية: عمود اسم وعمود كود، بأي ترتيب، بفاصلة أو فاصلة منقوطة أو تاب.
+      </p>
+      <input id="itemsFile" type="file" accept=".csv,text/csv" hidden>
+      <input id="mapFile" type="file" accept="application/json,.json" hidden>
     </div>
 
     <div class="set-card" id="installCard">

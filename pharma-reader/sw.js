@@ -27,6 +27,7 @@ const PRECACHE = [
   'pdfpages.js',
   'scanner.js',
   'save.js',
+  'mapping.js',
   'theme.css',
   'manifest.webmanifest',
   'engine/index.js',

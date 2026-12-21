@@ -9,6 +9,7 @@ import { openPdf, releaseCanvas, pdfSupported } from './pdfpages.js';
 import { classifyRow, isReconciled, LIMITS } from './decide.js';
 import { createScanner, cameraAvailable } from './scanner.js';
 import * as Save from './save.js';
+import * as Mapping from './mapping.js';
 
 /* ------------------------------------------------------------------ state */
 const FIELDS = [
@@ -24,7 +25,7 @@ const FIELDS = [
 ];
 
 const COLUMN_CHOICES = [
-  ['name', 'اسم الصنف'], ['nameEn', 'الاسم بالإنجليزية'], ['code', 'الكود'], ['qty', 'الكمية'],
+  ['name', 'اسم الصنف'], ['sysCode', 'كود السيستم'], ['nameEn', 'الاسم بالإنجليزية'], ['code', 'الكود'], ['qty', 'الكمية'],
   ['unit', 'الوحدة'], ['price', 'السعر'], ['discount', 'الخصم'], ['bonus', 'البونص'],
   ['batch', 'التشغيلة'], ['expiry', 'الصلاحية'], ['total', 'إجمالي السطر'],
 ];
@@ -38,7 +39,7 @@ const state = {
   images: [],
   rows: [],
   invoiceTotal: '',
-  columns: ['name', 'code', 'qty', 'price', 'discount', 'bonus', 'batch', 'expiry'],
+  columns: ['name', 'sysCode', 'code', 'qty', 'price', 'discount', 'bonus', 'batch', 'expiry'],
   format: 'csv',
   delimiter: ',',
   expanded: new Set(),
@@ -52,6 +53,7 @@ const state = {
   regroup: false,
   watch: { available: false, on: false, name: '', count: 0, line: '', kind: '' },
   save: { available: false, on: false, name: '', line: '', kind: '', file: '' },
+  map: { ready: false, items: [], byCode: new Map(), byNorm: new Map(), filter: 'all' },
   install: { canPrompt: false, installed: false, ios: false },
 };
 
@@ -100,6 +102,7 @@ async function boot() {
   initInstall();
   await refreshLicense();
   registerServiceWorker();
+  loadMappings().then(() => { resolveAllRows(); renderRows(); }).catch((err) => console.warn('mapping', err));
   initWatch().catch((err) => console.warn('watch init', err));
   initSave().catch((err) => console.warn('save init', err));
 }
@@ -215,6 +218,19 @@ function wireUi() {
   $('#saveToggle').addEventListener('change', (e) => toggleSave(e.target.checked));
   $('#watchToggle').addEventListener('change', (e) => toggleWatch(e.target.checked));
   $('#installBtn').addEventListener('click', doInstall);
+  $('#itemsImportBtn').addEventListener('click', () => $('#itemsFile').click());
+  $('#itemsFile').addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (file) importItemsCsv(file);
+  });
+  $('#mapExportBtn').addEventListener('click', exportMappingFile);
+  $('#mapImportBtn').addEventListener('click', () => $('#mapFile').click());
+  $('#mapFile').addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (file) importMappingFile(file);
+  });
   initCamera();
   $('#fileInput').addEventListener('change', (e) => {
     addFiles([...e.target.files]);
@@ -257,10 +273,23 @@ function wireUi() {
   $('#rowsList').addEventListener('input', onFieldInput);
   $('#rowsList').addEventListener('click', onRowClick);
   $('#rowsList').addEventListener('keydown', onRowKey);
-  $('#rowsList').addEventListener('focusout', () => {
+  $('#rowsList').addEventListener('focusout', (e) => {
+    const input = e.target.closest && e.target.closest('.input');
+    if (input && input.dataset.f === 'sysCode') {
+      const row = state.rows.find((r) => r.id === input.dataset.row);
+      if (row && input.value.trim() && (!row.sys || row.sys.code !== input.value.trim())) {
+        learnMapping(row).then(() => { renderRows(); persist(); });
+        state.regroup = false;
+        return;
+      }
+    }
     if (!state.regroup) return;
     state.regroup = false;
     setTimeout(() => { renderRows(); persist(); }, 0);
+  });
+  $('#mapFilter').addEventListener('click', () => {
+    state.map.filter = state.map.filter === 'unmapped' ? 'all' : 'unmapped';
+    renderRows();
   });
 }
 
@@ -308,6 +337,76 @@ function cloudErrorText(err) {
   if (status === 429) return 'تجاوز حد الاستخدام — رجعت للقارئ المحلي';
   if (err && err.message === 'gemini_bad_json') return 'رد السحابة غير مفهوم — رجعت للقارئ المحلي';
   return 'تعذّر الاتصال بالسحابة — رجعت للقارئ المحلي';
+}
+
+/* ------------------------------------------------------------------ mapping */
+const rowCode = (row) => String((row.fields.code && row.fields.code.value) || '').trim();
+const rowName = (row) => String((row.fields.name && row.fields.name.value) || '').trim();
+
+async function loadMappings() {
+  const { items, byCode, byNorm } = await Mapping.loadAll();
+  state.map.items = items;
+  state.map.byCode = byCode;
+  state.map.byNorm = byNorm;
+  state.map.ready = true;
+  renderMapStats();
+}
+
+/** code first, then the normalised name, then a suggestion the user confirms. */
+function resolveRow(row) {
+  const code = rowCode(row);
+  const norm = Mapping.normalizeName(rowName(row));
+  let hit = code ? state.map.byCode.get(code) : null;
+  if (!hit && norm) hit = state.map.byNorm.get(norm);
+  if (hit) {
+    row.sys = { code: hit.systemCode, name: hit.systemName || '', source: 'exact' };
+    row.sysSuggest = null;
+  } else {
+    row.sys = null;
+    row.sysSuggest = norm ? Mapping.suggest(norm, state.map.items) : null;
+  }
+  return row;
+}
+
+function resolveAllRows() {
+  for (const row of state.rows) resolveRow(row);
+  renderMapStats();
+}
+
+function renderMapStats() {
+  const el = $('#mapStats');
+  if (el) {
+    const mapped = state.rows.filter((r) => r.sys).length;
+    el.textContent = state.map.items.length
+      ? `${state.map.items.length} صنف في الدليل · ${mapped} من ${state.rows.length} سطر مرتبط`
+      : 'مفيش أصناف بعد — استورد ملف برنامج الصيدلية';
+  }
+  const count = $('#mapCount');
+  if (count) {
+    const mapped = state.rows.filter((r) => r.sys).length;
+    count.textContent = state.rows.length ? `${mapped} مرتبط · ${state.rows.length - mapped} غير مرتبط` : '';
+  }
+}
+
+async function learnMapping(row) {
+  const value = String((row.fields.sysCode && row.fields.sysCode.value) || '').trim();
+  if (!value) return;
+  const record = await Mapping.putMapping({
+    code: rowCode(row),
+    name: rowName(row),
+    systemCode: value,
+    systemName: rowName(row),
+    source: 'manual',
+  });
+  if (!record) return;
+  if (record.code) state.map.byCode.set(record.code, record);
+  if (record.norm) state.map.byNorm.set(record.norm, record);
+  state.map.items = [...state.map.items.filter((it) => it.key !== record.key), record];
+  row.sys = { code: record.systemCode, name: record.systemName, source: 'manual' };
+  row.sysSuggest = null;
+  row.fields.sysCode = { value: record.systemCode, confidence: 1, flags: [] };
+  renderMapStats();
+  showToast(`اتربط ${rowName(row) || 'الصنف'} بكود ${record.systemCode}`);
 }
 
 /** Re-run the auto-accept rules on a row after it changes. */
@@ -542,6 +641,7 @@ function buildInvoiceCsv() {
     lines.push(state.columns.map((k) => {
       if (k === 'total') return csvCell(lineTotal(row).toFixed(2));
       if (k === 'nameEn') return csvCell(row.fields.nameEn ? row.fields.nameEn.value : '');
+      if (k === 'sysCode') return csvCell(row.sys ? row.sys.code : (row.fields.code ? row.fields.code.value : ''));
       return csvCell(row.fields[k] ? row.fields[k].value : '');
     }).join(delim));
   }
@@ -582,6 +682,71 @@ async function writeInvoiceNow() {
   } catch (err) {
     console.warn('auto write failed', err);
     setSaveLine('تعذّر الحفظ في المجلد', 'err');
+  }
+}
+
+/* ------------------------------------------------------- item catalogue (CSV) */
+function setItemsLine(text, kind = '') {
+  const el = $('#itemsLine');
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'set-line ' + (kind === 'err' ? 'bad' : kind === 'ok' ? 'ok-text' : '');
+}
+
+async function importItemsCsv(file) {
+  try {
+    setItemsLine('بقرأ الملف…');
+    const text = await file.text();
+    const delimiter = Mapping.detectDelimiter(text);
+    const rows = Mapping.parseCsv(text, delimiter);
+    if (rows.length < 2) { setItemsLine('الملف فاضي أو مش CSV مفهوم', 'err'); return; }
+    const { nameIdx, codeIdx } = Mapping.guessColumns(rows);
+    const bar = $('#itemsProgress');
+    const res = await Mapping.importRows(rows, {
+      nameIdx, codeIdx,
+      onProgress: ({ imported, total }) => {
+        const pct = Math.round((imported / Math.max(1, total)) * 100);
+        if (bar) bar.style.width = `${pct}%`;
+        setItemsLine(`جاري الاستيراد… ${imported} من ${total}`);
+      },
+    });
+    if (bar) bar.style.width = '100%';
+    await loadMappings();
+    resolveAllRows();
+    renderRows();
+    setItemsLine(`اتحمّل ${res.imported} صنف من الملف (${res.skipped} سطر اتخطى)`, 'ok');
+    showToast(`أصناف الصيدلية: ${res.imported} صنف`);
+  } catch (err) {
+    console.warn('items import', err);
+    setItemsLine('تعذّر استيراد الملف', 'err');
+  }
+}
+
+async function exportMappingFile() {
+  const data = await Mapping.exportMapping();
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `pharma-reader-mapping-${new Date().toISOString().slice(0, 10)}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  showToast(`اتصدّر ربط ${data.count} صنف`);
+}
+
+async function importMappingFile(file) {
+  try {
+    const data = JSON.parse(await file.text());
+    const n = await Mapping.importMapping(data);
+    await loadMappings();
+    resolveAllRows();
+    renderRows();
+    setItemsLine(`اتحمّل ربط ${n} صنف من الملف`, 'ok');
+    showToast(`ربط الأصناف: ${n}`);
+  } catch (err) {
+    console.warn('mapping import', err);
+    setItemsLine('ملف الربط مش مفهوم', 'err');
   }
 }
 
@@ -887,6 +1052,7 @@ async function readImageEntry(im) {
       updateTotals();
     }
     im.rows = added;
+    resolveAllRows();
     im.status = added ? 'done' : 'failed';
     if (!added && !im.note) im.note = 'مالقاش سطور — جرّب صورة أوضح';
     if (added) scheduleWrite();
@@ -1097,16 +1263,30 @@ function rowCard(row, i) {
     ? '<span class="row-ok">مقبول</span>'
     : `<span class="row-flag">${flagged} حقل للمراجعة</span>`;
 
+  const sysBadge = row.sys
+    ? `<span class="sys-badge">مرتبط ${escapeHtml(row.sys.code)}</span>`
+    : (row.sysSuggest
+      ? `<button class="sys-suggest" data-act="accept-sys">مقترح ${escapeHtml(row.sysSuggest.item.systemCode)}</button>`
+      : '<span class="sys-badge none">غير مرتبط</span>');
+
+  const sysField = `<div class="field sys-field" data-wide="0">
+      <label class="field-label">كود السيستم</label>
+      <input class="input num ${row.sys ? 'ok' : ''}" data-row="${row.id}" data-f="sysCode"
+        value="${escapeAttr(row.sys ? row.sys.code : '')}" inputmode="numeric" placeholder="—">
+    </div>`;
+
   return `<div class="row-card ${row.auto ? 'accepted' : 'flagged'}" data-id="${row.id}" data-auto="${row.auto ? 1 : 0}" data-expanded="${expanded ? 1 : 0}">
     <div class="row-head">
       <span class="row-no">${i + 1}</span>
       <span class="row-title">${escapeHtml(row.fields.name.value || row.fields.code.value || 'سطر بدون اسم')}</span>
       ${rowPageChip(row)}
+      ${sysBadge}
       ${badge}
       <button class="icon-btn" data-act="del" aria-label="حذف السطر">🗑</button>
     </div>
     <div class="row-body">
       ${nameField}
+      ${sysField}
       ${cat}
       ${groups.map((g) => `<div class="grid3">${g.join('')}</div>`).join('')}
     </div>
@@ -1143,11 +1323,17 @@ function renderRows() {
     return;
   }
 
+  const entries = state.rows
+    .map((r, i) => ({ r, i }))
+    .filter(({ r }) => (state.map.filter === 'unmapped' ? !r.sys : true));
   const exceptions = [];
   const accepted = [];
-  state.rows.forEach((r, i) => (r.auto ? accepted : exceptions).push({ r, i }));
+  entries.forEach(({ r, i }) => (r.auto ? accepted : exceptions).push({ r, i }));
 
   const parts = [];
+  if (!entries.length) {
+    parts.push(`<div class="card"><div class="kv"><span>كل السطور مرتبطة بكود السيستم ✓</span></div></div>`);
+  }
   if (exceptions.length) {
     parts.push(`<div class="group-label">تحتاج مراجعة (${exceptions.length})</div>`);
     parts.push(exceptions.map(({ r, i }) => rowCard(r, i)).join(''));
@@ -1175,6 +1361,13 @@ function renderRows() {
   $('#reviewCount').textContent = `${state.rows.length} سطر${exceptions.length ? ` · ${exceptions.length} للمراجعة` : ' · كلها مقبولة'}`;
   renderDecisionBanner(exceptions.length, state.rows.length);
   renderTruncation();
+  renderMapStats();
+  const filterBtn = $('#mapFilter');
+  if (filterBtn) {
+    const unmapped = state.rows.filter((r) => !r.sys).length;
+    filterBtn.textContent = state.map.filter === 'unmapped' ? 'إظهار الكل' : `غير مرتبط (${unmapped})`;
+    filterBtn.classList.toggle('on', state.map.filter === 'unmapped');
+  }
   updateTotals();
 }
 
@@ -1309,6 +1502,11 @@ function onFieldInput(e) {
   const row = state.rows.find((r) => r.id === input.dataset.row);
   if (!row) return;
   const key = input.dataset.f;
+  if (key === 'sysCode') {
+    row.fields.sysCode = { value: input.value, confidence: 1, flags: [] };
+    if (input.value.trim().length >= 1) state.regroup = true;
+    return;
+  }
   row.fields[key] = { value: input.value, confidence: 1, flags: [] };
   row.reviewFields = row.reviewFields.filter((f) => f !== key);
   row.needsReview = row.reviewFields.length > 0;
@@ -1328,6 +1526,16 @@ function onRowClick(e) {
     const id = del.closest('.row-card').dataset.id;
     state.rows = state.rows.filter((r) => r.id !== id);
     renderRows(); persist();
+    return;
+  }
+  const sug = e.target.closest('[data-act="accept-sys"]');
+  if (sug) {
+    const card = sug.closest('.row-card');
+    const row = state.rows.find((r) => r.id === card.dataset.id);
+    if (row && row.sysSuggest) {
+      row.fields.sysCode = { value: row.sysSuggest.item.systemCode, confidence: 1, flags: [] };
+      learnMapping(row).then(() => { renderRows(); persist(); });
+    }
     return;
   }
   const cat = e.target.closest('[data-act="accept-cat"]');
@@ -1394,6 +1602,7 @@ function buildCsv() {
     lines.push(state.columns.map((k) => {
       if (k === 'total') return csvCell(lineTotal(row).toFixed(2));
       if (k === 'nameEn') return csvCell(row.fields.nameEn ? row.fields.nameEn.value : '');
+      if (k === 'sysCode') return csvCell(row.sys ? row.sys.code : (row.fields.code ? row.fields.code.value : ''));
       return csvCell(row.fields[k] ? row.fields[k].value : '');
     }).join(delim));
   }
@@ -1414,6 +1623,7 @@ function buildJson() {
       o.lineTotal = lineTotal(r).toFixed(2);
       o.needsReview = r.needsReview;
       o.autoAccepted = !!r.auto;
+      o.systemCode = r.sys ? r.sys.code : '';
       if (r.source && r.source.page) o.page = r.source.page;
       return o;
     }),
@@ -1438,7 +1648,7 @@ function download() {
 }
 
 /* --------------------------------------------------------------- clipboard */
-const CLIP_COLUMNS = ['name', 'code', 'qty', 'unit', 'price', 'discount', 'batch', 'expiry'];
+const CLIP_COLUMNS = ['code', 'qty', 'unit', 'price', 'discount', 'batch', 'expiry'];
 
 /** Tabs and newlines inside a cell would break the paste, so they go. */
 function clipCell(value) {
@@ -1449,7 +1659,12 @@ function clipCell(value) {
  *  ready to paste into any grid — no integration, no automation. */
 function buildClipboardTsv() {
   return state.rows.map((row) => {
-    const cells = CLIP_COLUMNS.map((k) => clipCell(row.fields[k] ? row.fields[k].value : ''));
+    const code = clipCell(row.fields.code ? row.fields.code.value : '');
+    // the pharmacy system's own code when we know it; the distributor's code
+    // when we do not, so a paste never loses the link back to the paper
+    const sys = clipCell(row.sys ? row.sys.code : code);
+    const cells = [clipCell(row.fields.name ? row.fields.name.value : ''), sys,
+      ...CLIP_COLUMNS.map((k) => clipCell(row.fields[k] ? row.fields[k].value : ''))];
     cells.push(lineTotal(row).toFixed(2));
     return cells.join('\t');
   }).join('\r\n');
