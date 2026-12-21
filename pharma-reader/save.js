@@ -151,8 +151,32 @@ export function createWriter({ onStatus = () => {} } = {}) {
    * Write one invoice. `key` keeps a batch's invoices in separate files while
    * pages of the same invoice keep landing in the same one.
    */
+  /**
+   * When the app is served from the pharmacy PC over the local network, the
+   * invoice also goes straight to that PC, which is where the stock system
+   * lives. On the PC itself (localhost) the folder write is the whole story.
+   */
+  async function sendToHost(csv, base) {
+    try {
+      if (typeof location === 'undefined' || location.protocol !== 'http:') return false;
+      const host = location.hostname;
+      if (!host || host === 'localhost' || host === '127.0.0.1') return false;
+      const res = await fetch('/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/csv;charset=utf-8', 'X-File-Name': String(base || 'invoice') },
+        body: csv,
+      });
+      return !!(res && res.ok);
+    } catch {
+      return false;
+    }
+  }
+
   async function write(csv, base, { subfolder = '', key = '' } = {}) {
-    if (!dir) return { ok: false, reason: 'no_folder' };
+    const sent = await sendToHost(csv, base);
+    if (!dir) return sent
+      ? { ok: true, name: (base || 'invoice') + '.csv', writes, folder: '', host: true }
+      : { ok: false, reason: 'no_folder' };
     const folder = await dirFor(subfolder);
     let session = sessions.get(key);
     if (!session) {
