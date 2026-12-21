@@ -83,12 +83,22 @@ async function boot() {
       file: null,
       url: '',
       rows: (inv.rows || []).map(normalizeStoredRow).filter(Boolean),
-      // a read that was cut off by the reload has no file behind it any more
-      status: inv.status === 'reading' || inv.status === 'queued' ? 'failed' : inv.status,
-      note: inv.status === 'reading' || inv.status === 'queued' ? 'القراءة اتقطعت قبل ما تخلص' : inv.note,
+      status: inv.status === 'reading' || inv.status === 'cloud-wait' ? 'queued' : inv.status,
     }));
     state.activeId = state.invoices[state.invoices.length - 1].id;
     bindActive();
+
+    // put the files back and carry on where the queue stopped
+    let resumable = 0;
+    for (const inv of state.invoices) {
+      if (inv.status !== 'queued') continue;
+      const blob = await Invoices.loadBlob(inv.id);
+      if (!blob) { inv.status = 'failed'; inv.note = 'الملف مش موجود بعد إعادة التحميل'; continue; }
+      inv.file = new File([blob], inv.name, { type: blob.type || (isPdfFile({ name: inv.name, type: '' }) ? 'application/pdf' : 'image/jpeg') });
+      inv.kind = /\.pdf$/i.test(inv.name) ? 'pdf' : 'image';
+      resumable++;
+    }
+    if (resumable) setTimeout(() => pump(), 600);
   } else {
     const draft = Store.loadDraft();
     if (draft && Array.isArray(draft.rows) && draft.rows.length) {
@@ -862,6 +872,7 @@ const isPdfFile = (file) => (file.type === 'application/pdf') || /\.pdf$/i.test(
 const STATUS_LABEL = {
   queued: 'في الانتظار',
   reading: 'قيد القراءة',
+  'cloud-wait': 'مستنية دور السحابة',
   done: 'مقروءة',
   review: 'فيها مراجعة',
   incomplete: 'ناقصة',
@@ -923,7 +934,13 @@ function openInvoice(id, { goTo = 3 } = {}) {
 function enqueueFiles(files, source = 'picker') {
   const list = [...files].filter(Boolean);
   if (!list.length) return;
-  for (const file of list) state.invoices.push(makeInvoice(file, source));
+  for (const file of list) {
+    const inv = makeInvoice(file, source);
+    state.invoices.push(inv);
+    // written down before it is read: a reload must not lose a queued invoice
+    Invoices.saveInvoice(inv);
+    Invoices.saveBlob(inv.id, file);
+  }
   if (!state.activeId || !activeInvoice()) {
     state.activeId = state.invoices[0].id;
     bindActive();
@@ -960,7 +977,9 @@ function renderInvoices() {
     if (inv.rows.length) bits.push(`${inv.rows.length} سطر`);
     if (inv.sent) bits.push(`اتبعتت ✓`);
     if (!bits.length) bits.push(`${(inv.size / 1024).toFixed(0)} ك.ب`);
-    const wait = inv.waiting && !inv.sent ? '<span class="send-wait">مستنية مراجعة</span>' : '';
+    const wait = inv.waiting && !inv.sent
+      ? `<span class="send-wait">${inv.needFolder ? 'مستنية مجلد الحفظ' : 'مستنية مراجعة'}</span>`
+      : '';
     return `<div class="invoice-item${active}" data-id="${inv.id}">
       ${thumb}
       <div class="invoice-meta">
@@ -986,6 +1005,7 @@ function renderInvoices() {
       state.invoices = state.invoices.filter((x) => x.id !== id);
       if (state.activeId === id) { state.activeId = state.invoices[0] ? state.invoices[0].id : null; bindActive(); }
       await Invoices.deleteInvoice(id);
+      await Invoices.deleteBlob(id);
       renderInvoices();
       renderReview();
       renderExport();
@@ -1013,12 +1033,13 @@ function renderBatch() {
   const pct = total ? Math.round((finished / total) * 100) : 0;
   const sent = state.invoices.filter((i) => i.sent).length;
   const waiting = state.invoices.filter((i) => i.waiting && !i.sent).length;
+  const noFolder = state.invoices.some((i) => i.needFolder && !i.sent);
   bar.innerHTML = `<div class="batch-line">
       <strong>${ar(finished)} من ${ar(total)}</strong>
       <span>${current ? `بقرأ ${escapeHtml(current.name)}` : 'خلصت الدفعة'}</span>
     </div>
     <div class="progress"><div class="progress-bar" style="width:${pct}%"></div></div>
-    <div class="batch-sub">${sent ? `اتبعتت ${ar(sent)} للسيستم · ` : ''}${waiting ? `${ar(waiting)} مستنية مراجعة` : ''}</div>`;
+    <div class="batch-sub">${sent ? `اتبعتت ${ar(sent)} للسيستم · ` : ''}${waiting ? `${ar(waiting)} ${noFolder ? 'مستنية مجلد الحفظ' : 'مستنية مراجعة'}` : ''}</div>`;
 }
 
 /* ------------------------------------------------------------------ step 2 */
@@ -1145,6 +1166,7 @@ async function processInvoice(inv) {
   resolveAllRows();
   computeReconciled(inv);
   await Invoices.saveInvoice(inv);
+  Invoices.deleteBlob(inv.id); // the page is read; the pixels are not needed
   await maybeAutoSend(inv);
   if (inv.id === state.activeId) {
     state.rows = inv.rows;
@@ -1198,12 +1220,70 @@ async function readPdfInvoice(inv) {
   if (inv.skipped) inv.note = `اتقرأ ${inv.pagesRead} من ${inv.pages} صفحة`;
 }
 
+/* ------------------------------------------------------- cloud pacing */
+const CLOUD_GAP_MS = 2000; // Google's free tier punishes a tight loop with 429
+const CLOUD_WAITS = [5000, 15000, 45000];
+let cloudLast = 0;
+let cloudChain = Promise.resolve();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** One request in flight, at least two seconds apart. */
+function pacedCloud(file) {
+  const run = async () => {
+    const gap = CLOUD_GAP_MS - (Date.now() - cloudLast);
+    if (gap > 0) await sleep(gap);
+    cloudLast = Date.now();
+    return extractWithGemini({ file, apiKey: state.settings.apiKey });
+  };
+  const p = cloudChain.then(run, run);
+  cloudChain = p.then(() => {}, () => {});
+  return p;
+}
+
+/** A 429 is a wait, not a failure — and so is a 503 or a dead network. */
+function isTransient(err) {
+  if (!err) return false;
+  const status = err.status;
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) return true;
+  if (err.name === 'TypeError' || err.name === 'AbortError' || err.name === 'TimeoutError') return true;
+  return false;
+}
+
+async function cloudWait(inv, ms, err) {
+  inv.status = 'cloud-wait';
+  const reason = err && err.status === 429 ? 'حد طلبات السحابة' : 'السحابة مش متجاوبة';
+  const started = Date.now();
+  while (Date.now() - started < ms) {
+    const left = Math.max(0, Math.ceil((ms - (Date.now() - started)) / 1000));
+    inv.note = `${reason} — مستنية ${ar(left)} ثانية`;
+    renderInvoices();
+    renderBatch();
+    renderRead();
+    await sleep(500);
+  }
+  inv.status = 'reading';
+  inv.note = '';
+}
+
+/** Read one page with the cloud, waiting out the rate limit instead of dying. */
+async function cloudRead(source, inv) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await pacedCloud(source.src);
+    } catch (err) {
+      if (!isTransient(err) || attempt >= CLOUD_WAITS.length) throw err;
+      console.warn(`cloud ${err.status || err.name} — waiting ${CLOUD_WAITS[attempt]}ms`);
+      await cloudWait(inv, CLOUD_WAITS[attempt], err);
+    }
+  }
+}
+
 /** One page: cloud first when it is allowed, local otherwise. */
 async function readSource(source, inv) {
   const push = (row) => { inv.rows.push(row); };
   if (cloudEnabled()) {
     try {
-      const res = await extractWithGemini({ file: source.src, apiKey: state.settings.apiKey });
+      const res = await cloudRead(source, inv);
       for (const r of res.rows) push(rowFromStructured(r, source));
       if (!inv.invoiceTotal && res.invoiceTotal) {
         inv.invoiceTotal = String(res.invoiceTotal);
@@ -1218,7 +1298,10 @@ async function readSource(source, inv) {
       return res.rows.length;
     } catch (err) {
       console.warn('cloud read failed', err);
-      inv.note = cloudErrorText(err);
+      inv.note = err && err.status === 429
+        ? 'السحابة رفضت ٣ مرات (حد الاستخدام) — اقرأت الصفحة بالمحلي'
+        : cloudErrorText(err);
+      inv.cloudFallback = true;
     }
   }
   const worker = await getWorker();

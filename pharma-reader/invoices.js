@@ -13,6 +13,7 @@
 
 const DB_NAME = 'pr.invoices.v1';
 const DB_STORE = 'invoices';
+const BLOB_STORE = 'files';
 
 let dbPromise = null;
 
@@ -25,6 +26,10 @@ function openDb() {
       const db = req.result;
       if (!db.objectStoreNames.contains(DB_STORE)) {
         db.createObjectStore(DB_STORE, { keyPath: 'id' });
+      }
+      // the file itself, so a queue interrupted by a reload can carry on
+      if (!db.objectStoreNames.contains(BLOB_STORE)) {
+        db.createObjectStore(BLOB_STORE);
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -92,6 +97,57 @@ export async function loadInvoices() {
   }
 }
 
+/** Keep the file with the invoice so an interrupted queue can resume. */
+export async function saveBlob(id, blob) {
+  try {
+    const db = await openDb();
+    const tx = db.transaction(BLOB_STORE, 'readwrite');
+    tx.objectStore(BLOB_STORE).put(blob, id);
+    await done(tx);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function loadBlob(id) {
+  try {
+    const db = await openDb();
+    const tx = db.transaction(BLOB_STORE, 'readonly');
+    const value = await new Promise((resolve) => {
+      const r = tx.objectStore(BLOB_STORE).get(id);
+      r.onsuccess = () => resolve(r.result || null);
+      r.onerror = () => resolve(null);
+    });
+    return value || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteBlob(id) {
+  try {
+    const db = await openDb();
+    const tx = db.transaction(BLOB_STORE, 'readwrite');
+    tx.objectStore(BLOB_STORE).delete(id);
+    await done(tx);
+  } catch {}
+}
+
+export async function pendingIds() {
+  try {
+    const db = await openDb();
+    const tx = db.transaction(BLOB_STORE, 'readonly');
+    return await new Promise((resolve) => {
+      const r = tx.objectStore(BLOB_STORE).getAllKeys();
+      r.onsuccess = () => resolve(r.result || []);
+      r.onerror = () => resolve([]);
+    });
+  } catch {
+    return [];
+  }
+}
+
 export async function deleteInvoice(id) {
   try {
     const db = await openDb();
@@ -107,5 +163,8 @@ export async function clearInvoices() {
     const tx = db.transaction(DB_STORE, 'readwrite');
     tx.objectStore(DB_STORE).clear();
     await done(tx);
+    const tx2 = db.transaction(BLOB_STORE, 'readwrite');
+    tx2.objectStore(BLOB_STORE).clear();
+    await done(tx2);
   } catch {}
 }
