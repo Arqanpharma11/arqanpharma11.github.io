@@ -2893,11 +2893,17 @@ function pcCsv(inv) {
 
 function pcRows(inv) {
   const rows = inv ? inv.rows : state.rows;
+  const v = (row, k) => (row.fields[k] && row.fields[k].value !== undefined ? String(row.fields[k].value) : '');
   return rows.map((row) => ({
-    name: row.fields.name ? row.fields.name.value : '',
-    code: row.sys ? row.sys.code : (row.fields.code ? row.fields.code.value : ''),
-    qty: row.fields.qty ? row.fields.qty.value : '',
-    price: row.fields.price ? row.fields.price.value : '',
+    name: v(row, 'name'),
+    code: row.sys ? row.sys.code : v(row, 'code'),
+    qty: v(row, 'qty'),
+    unit: v(row, 'unit'),
+    price: v(row, 'price'),
+    discount: v(row, 'discount'),
+    bonus: v(row, 'bonus'),
+    batch: v(row, 'batch'),
+    expiry: v(row, 'expiry'),
     total: lineTotal(row).toFixed(2),
     file: row.source && row.source.name ? String(row.source.name).replace(/\.[a-z0-9]+$/i, '').slice(0, 24) : '',
   }));
