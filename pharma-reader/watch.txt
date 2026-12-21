@@ -1,0 +1,181 @@
+# Pharma Reader - invoice watcher (pure PowerShell)
+# Runs in memory: no file to unblock, nothing to install.
+$ErrorActionPreference = 'Continue'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName Microsoft.VisualBasic
+
+$CFGDIR = Join-Path $env:LOCALAPPDATA 'PharmaWatch'
+if (-not (Test-Path $CFGDIR)) { New-Item -ItemType Directory -Path $CFGDIR -Force | Out-Null }
+$LOG = Join-Path $CFGDIR 'log.txt'
+function Log([string]$m) {
+  try {
+    if (Test-Path $LOG) { if ((Get-Item $LOG).Length -gt 1MB) { Remove-Item $LOG -Force -ErrorAction SilentlyContinue } }
+    Add-Content -LiteralPath $LOG -Value ('[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] ' + $m) -Encoding UTF8
+  } catch {}
+}
+
+$Folder = ''
+$fp = Join-Path $CFGDIR 'folder.txt'
+if (Test-Path $fp) { $Folder = (Get-Content $fp -Raw).Trim() }
+if (-not $Folder -or -not (Test-Path $Folder)) {
+  $def = Join-Path $env:USERPROFILE 'Documents\PharmaInvoices'
+  Write-Host ''
+  Write-Host '  Invoice folder. Press Enter to use: ' -NoNewline; Write-Host $def -ForegroundColor Cyan
+  $Folder = Read-Host '  Folder'
+  if (-not $Folder) { $Folder = $def }
+  if (-not (Test-Path $Folder)) { New-Item -ItemType Directory -Path $Folder -Force | Out-Null }
+  $Folder | Out-File -LiteralPath $fp -Encoding UTF8
+}
+
+$Title = ''
+$tp = Join-Path $CFGDIR 'title.txt'
+if (Test-Path $tp) { $Title = (Get-Content $tp -Raw).Trim() }
+
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public class WinApi2 {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+}
+"@
+function Get-ForegroundTitle() {
+  try {
+    $h = [WinApi2]::GetForegroundWindow()
+    $sb = New-Object System.Text.StringBuilder 512
+    [void][WinApi2]::GetWindowText($h, $sb, $sb.Capacity)
+    return $sb.ToString()
+  } catch { return '' }
+}
+function Activate-Target([string]$t) {
+  if (-not $t) { return $false }
+  try {
+    $p = Get-Process | Where-Object { $_.MainWindowTitle -and $_.MainWindowTitle -like "*$t*" } | Select-Object -First 1
+    if ($p) { [Microsoft.VisualBasic.Interaction]::AppActivate($p.Id); return $true }
+  } catch {}
+  return $false
+}
+function ConvertFrom-CsvLine([string]$line) {
+  $fields = New-Object System.Collections.ArrayList
+  $cur = New-Object System.Text.StringBuilder
+  $inQ = $false
+  for ($i = 0; $i -lt $line.Length; $i++) {
+    $ch = $line[$i]
+    if ($inQ) {
+      if ($ch -eq '"') {
+        if ($i + 1 -lt $line.Length -and $line[$i+1] -eq '"') { [void]$cur.Append('"'); $i++ } else { $inQ = $false }
+      } else { [void]$cur.Append($ch) }
+    } else {
+      if ($ch -eq '"') { $inQ = $true }
+      elseif ($ch -eq ',') { [void]$fields.Add($cur.ToString()); [void]$cur.Clear() }
+      else { [void]$cur.Append($ch) }
+    }
+  }
+  [void]$fields.Add($cur.ToString())
+  return ,$fields.ToArray()
+}
+function Test-HeaderRow($f) {
+  $j = ($f -join ' ')
+  if ($j -match 'اسم|الصنف|الكمية|السعر') { return $true }
+  if ($j -match '(?i)\bname\b|\bqty\b|\bprice\b') { return $true }
+  return $false
+}
+function Wait-Stable([string]$p) {
+  $last = -1
+  for ($i = 0; $i -lt 40; $i++) {
+    try { $len = (Get-Item -LiteralPath $p -ErrorAction Stop).Length; if ($len -gt 0 -and $len -eq $last) { return $true }; $last = $len } catch {}
+    Start-Sleep -Milliseconds 250
+  }
+  return $false
+}
+function Set-Clip([string]$t) {
+  for ($i = 0; $i -lt 5; $i++) { try { [System.Windows.Forms.Clipboard]::SetText($t); return $true } catch { Start-Sleep -Milliseconds 300 } }
+  return $false
+}
+function Invoke-Invoice([string]$path) {
+  try {
+    if (-not (Wait-Stable $path)) { Write-Host '  still writing, waiting' -ForegroundColor Yellow; return }
+    $raw = Get-Content -LiteralPath $path -Encoding UTF8
+    if (-not $raw) { return }
+    $rows = @(); $first = $true
+    foreach ($line in $raw) {
+      if ([string]::IsNullOrWhiteSpace($line)) { continue }
+      $f = ConvertFrom-CsvLine $line
+      if ($f.Count -lt 2) { continue }
+      if ($first -and (Test-HeaderRow $f)) { $first = $false; continue }
+      $first = $false
+      $rows += ($f -join "`t")
+    }
+    if ($rows.Count -eq 0) { return }
+    if (-not (Set-Clip ($rows -join "`r`n"))) { Write-Host '  clipboard busy' -ForegroundColor Red; return }
+    Write-Host ''
+    Write-Host ('  ' + (Split-Path $path -Leaf) + ' : ' + $rows.Count + ' rows ready') -ForegroundColor Green
+    Write-Host '  3 seconds - click the first cell in your program...' -ForegroundColor Cyan
+    [console]::Beep(880, 120)
+    for ($s = 3; $s -ge 1; $s--) { Write-Host ("  $s") -NoNewline; Start-Sleep -Seconds 1 }
+    Write-Host ''
+    $ok = Activate-Target $Title
+    if (-not $ok) {
+      $fg = Get-ForegroundTitle
+      if ($fg -and $fg -notmatch '(?i)powershell|cmd\.exe|Pharma Reader') {
+        $Title = $fg
+        $Title | Out-File -LiteralPath (Join-Path $CFGDIR 'title.txt') -Encoding UTF8
+        Write-Host ('  learned: ' + $Title) -ForegroundColor Green
+        Log ('learned: ' + $Title)
+      } else {
+        Write-Host '  open the pharmacy program and keep it in front' -ForegroundColor Yellow
+      }
+    }
+    Start-Sleep -Milliseconds 250
+    [System.Windows.Forms.SendKeys]::SendWait('^v')
+    Start-Sleep -Milliseconds 400
+    [console]::Beep(1200, 120)
+    Write-Host '  pasted.' -ForegroundColor Green
+    Log ('pasted ' + (Split-Path $path -Leaf) + ' rows=' + $rows.Count)
+  } catch { Write-Host ('  error: ' + $_.Exception.Message) -ForegroundColor Red }
+}
+
+# startup shortcut so it runs by itself
+try {
+  $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'PharmaWatch.lnk'
+  if (-not (Test-Path $lnk)) {
+    $self = $MyInvocation.MyCommand.Path
+    if ($self -and (Test-Path $self)) {
+      $ws = New-Object -ComObject WScript.Shell
+      $s = $ws.CreateShortcut($lnk)
+      $s.TargetPath = 'powershell.exe'
+      $s.Arguments = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Minimized -File "' + $self + '"'
+      $s.WindowStyle = 7
+      $s.Save()
+      Write-Host '  added to Windows startup' -ForegroundColor Green
+    }
+  }
+} catch {}
+
+$ready = Join-Path $Folder 'ready'
+if (Test-Path $ready) { $Folder = $ready }
+Write-Host ''
+Write-Host '  Pharma Reader watcher' -ForegroundColor Green
+Write-Host ('  watching: ' + $Folder) -ForegroundColor Cyan
+Write-Host '  keep this window open. close it to stop.' -ForegroundColor Cyan
+Write-Host ''
+
+$w = New-Object System.IO.FileSystemWatcher
+$w.Path = (Resolve-Path -LiteralPath $Folder).Path
+$w.Filter = '*.csv'
+$w.NotifyFilter = [System.IO.NotifyFilters]::FileName -bor [System.IO.NotifyFilters]::LastWrite
+$w.EnableRaisingEvents = $true
+$global:seen = @{}
+$action = {
+  $p = $Event.SourceEventArgs.FullPath
+  if (-not $p) { return }
+  if ($global:seen.ContainsKey($p)) { return }
+  $global:seen[$p] = $true
+  Start-Sleep -Milliseconds 500
+  Invoke-Invoice $p
+}
+Register-ObjectEvent -InputObject $w -EventName Created -Action $action | Out-Null
+Register-ObjectEvent -InputObject $w -EventName Renamed -Action $action | Out-Null
+Write-Host '  running...' -ForegroundColor DarkGray
+while ($true) { Start-Sleep -Milliseconds 500 }
