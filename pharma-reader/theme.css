@@ -653,3 +653,76 @@ main { padding: 16px 16px 24px; max-width: 620px; margin: 0 auto; }
 .preview-table tr.bad td { background: var(--red-bg); }
 .preview-bad { color: var(--red); font-weight: 700; }
 .invoice-size.failed-reason { color: var(--red); font-weight: 700; }
+
+/* ------------------------------------------------- the pharmacy PC screen */
+.pc-banner {
+  margin: 12px 16px 0;
+  padding: 16px 18px;
+  border-radius: var(--radius);
+  background: var(--primary-soft);
+  border: 1.5px solid #BFE0D6;
+  text-align: center;
+}
+.pc-banner-title { font-size: 15px; color: var(--primary-dark); font-weight: 700; }
+.pc-banner-addr {
+  direction: ltr;
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: .5px;
+  color: var(--primary-dark);
+  margin: 6px 0 4px;
+  word-break: break-all;
+}
+.pc-banner-sub { font-size: 13px; color: var(--muted); }
+
+.pc-panel {
+  margin: 4px 0 18px;
+  padding: 16px;
+  background: var(--card);
+  border: 1.5px solid #BFE0D6;
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+.pc-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 10px; }
+.pc-head strong { font-size: 16px; color: var(--primary-dark); }
+.pc-count { font-size: 13px; color: var(--muted); }
+.pc-file { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.pc-file-name { font-size: 14px; font-weight: 700; direction: ltr; word-break: break-all; }
+.pc-file-time { font-size: 12px; color: var(--muted); direction: ltr; }
+.pc-table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; }
+.pc-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.pc-table th {
+  background: #F3F7F5;
+  color: var(--muted);
+  font-weight: 400;
+  padding: 7px 8px;
+  text-align: right;
+  white-space: nowrap;
+}
+.pc-table td { padding: 7px 8px; border-top: 1px solid var(--line); }
+.pc-table td.num { direction: ltr; text-align: left; white-space: nowrap; }
+.pc-table .pc-chip {
+  display: inline-block;
+  margin-inline-start: 6px;
+  padding: 1px 6px;
+  border-radius: 8px;
+  background: var(--primary-soft);
+  color: var(--primary-dark);
+  font-size: 11px;
+  direction: ltr;
+}
+.pc-total { display: flex; align-items: baseline; justify-content: space-between; margin: 12px 2px 6px; }
+.pc-total span { font-size: 14px; color: var(--muted); }
+.pc-total strong { font-size: 28px; color: var(--ink); direction: ltr; }
+.pc-older { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 12px; }
+.pc-older button {
+  font: inherit;
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1.5px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.pc-older button.on { border-color: var(--primary); color: var(--primary-dark); background: var(--primary-soft); }
