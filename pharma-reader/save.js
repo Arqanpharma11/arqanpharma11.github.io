@@ -151,11 +151,7 @@ export function createWriter({ onStatus = () => {} } = {}) {
    * Write one invoice. `key` keeps a batch's invoices in separate files while
    * pages of the same invoice keep landing in the same one.
    */
-  /**
-   * When the app is served from the pharmacy PC over the local network, the
-   * invoice also goes straight to that PC, which is where the stock system
-   * lives. On the PC itself (localhost) the folder write is the whole story.
-   */
+  /** Served from the pharmacy PC: the invoice also goes straight to it. */
   async function sendToHost(csv, base) {
     try {
       if (typeof location === 'undefined' || location.protocol !== 'http:') return false;
