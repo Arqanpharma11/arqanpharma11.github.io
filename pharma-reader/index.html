@@ -43,12 +43,29 @@
     </div>
   </header>
 
+  <div id="pcBanner" class="pc-banner hidden">
+    <div class="pc-banner-title">افتح العنوان ده على الموبايل</div>
+    <div id="pcBannerAddr" class="pc-banner-addr"></div>
+    <div class="pc-banner-sub" id="pcBannerSub"></div>
+  </div>
+
   <main id="main">
 
     <!-- step 1: add invoices -->
     <section class="step" data-step="1">
       <h2 class="step-title">الفواتير</h2>
       <p class="step-sub">صوّر الفاتورة كاملة، والإضاءة من فوق. كل ما كانت الصورة أوضح، القراءة تطلع أدق.</p>
+
+      <section id="pcPanel" class="pc-panel hidden">
+        <div class="pc-head">
+          <strong>وصل من الموبايل</strong>
+          <span class="pc-count" id="pcCount"></span>
+        </div>
+        <div id="pcNewest" class="pc-newest"></div>
+        <div id="pcOlder" class="pc-older"></div>
+        <button id="pcPushBtn" class="btn btn-primary btn-block">ابعت للنظام</button>
+        <p class="tiny muted center" id="pcLine"></p>
+      </section>
 
       <button id="cameraBtn" class="add-card camera-card hidden">
         <span class="add-icon">◎</span>
@@ -71,6 +88,8 @@
       <div id="batchBar" class="batch-bar hidden"></div>
 
       <div id="invoiceList" class="invoice-list"></div>
+      <button id="mergeBtn" class="btn btn-ghost btn-block hidden">اجمع الكل في فاتورة واحدة</button>
+      <p class="tiny muted center hidden" id="mergeHint"></p>
 
       <div class="spacer"></div>
       <button id="readBtn" class="btn btn-primary btn-block" disabled>ابدأ القراءة</button>
@@ -299,6 +318,27 @@
         <button id="installBtn" class="btn btn-ghost btn-sm hidden">تثبيت</button>
       </div>
     </div>
+  </div>
+</div>
+
+<!-- where the invoice actually goes -->
+<div id="pcSheet" class="sheet hidden">
+  <div class="sheet-panel">
+    <div class="sheet-head">
+      <h3>الفاتورة على الكمبيوتر</h3>
+      <button id="pcSheetClose" class="icon-btn" aria-label="إغلاق">✕</button>
+    </div>
+    <p class="tiny muted" style="margin:0 0 10px" id="pcSheetBody">
+      النسخ بيحصل على الجهاز اللي في إيدك، والكمبيوتر مش بيشوفه. عشان الفاتورة توصل للكمبيوتر، افتح البرنامج
+      من عنوان الكمبيوتر نفسه، وبعدها دوس «ابعت للكمبيوتر».
+    </p>
+    <label class="field-label" for="pcAddr">عنوان الكمبيوتر</label>
+    <input id="pcAddr" class="input" dir="ltr" placeholder="http://192.168.1.5:8787/" autocomplete="off" spellcheck="false">
+    <p class="tiny muted" style="margin:8px 0 0">
+      العنوان مكتوب في الشاشة السودة على الكمبيوتر، وفي ملف address.txt جنب البرنامج.
+    </p>
+    <button id="pcOpenBtn" class="btn btn-primary btn-block" style="margin-top:14px">افتح العنوان ده</button>
+    <button id="pcCopyBtn" class="btn btn-ghost btn-block" style="margin-top:8px">انسخ على الموبايل برضه</button>
   </div>
 </div>
 
