@@ -43,12 +43,14 @@ const state = {
   invoices: [],
   activeId: null,
   queue: { running: false },
+  jobs: [],
+  combinedId: null,
   columns: ['name', 'sysCode', 'code', 'qty', 'price', 'discount', 'bonus', 'batch', 'expiry'],
   format: 'csv',
   delimiter: ',',
   expanded: new Set(),
   license: null,
-  settings: { apiKey: '', reader: 'auto' },
+  settings: { apiKey: '', reader: 'auto', combine: false },
   catalog: null,
   worker: null,
   busy: false,
@@ -139,6 +141,10 @@ async function boot() {
   await refreshLicense();
   registerServiceWorker();
   loadMappings().then(() => { resolveAllRows(); renderRows(); }).catch((err) => console.warn('mapping', err));
+  if (state.settings.combine) {
+    ensureCombinedInvoice();
+    restoreJobs();
+  }
   initWatch().catch((err) => console.warn('watch init', err));
   initSave().catch((err) => console.warn('save init', err));
 }
@@ -254,6 +260,14 @@ function wireUi() {
   $('#saveToggle').addEventListener('change', (e) => toggleSave(e.target.checked));
   $('#watchToggle').addEventListener('change', (e) => toggleWatch(e.target.checked));
   $('#installBtn').addEventListener('click', doInstall);
+  $('#combineToggle').addEventListener('change', (e) => {
+    state.settings.combine = e.target.checked;
+    Store.saveSettings(state.settings);
+    if (state.settings.combine && !state.combinedId) ensureCombinedInvoice();
+    renderInvoices();
+    renderBatch();
+    renderSettings();
+  });
   $('#itemsImportBtn').addEventListener('click', () => $('#itemsFile').click());
   $('#itemsFile').addEventListener('change', (e) => {
     const file = e.target.files && e.target.files[0];
@@ -356,6 +370,8 @@ function openSettings() {
 }
 
 function renderSettings() {
+  const combine = $('#combineToggle');
+  if (combine) combine.checked = !!state.settings.combine;
   const reader = state.settings.reader || 'auto';
   $$('#readerSeg .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.reader === reader));
   $('#apiKey').placeholder = state.settings.apiKey
@@ -727,6 +743,34 @@ function buildInvoiceCsv(inv = activeInvoice()) {
 }
 
 
+function saveJobs() {
+  try {
+    localStorage.setItem('pr.jobs.v1', JSON.stringify(state.jobs.map((j) => ({ id: j.id, name: j.name, invoiceId: j.invoiceId, status: j.status }))));
+  } catch {}
+}
+
+async function restoreJobs() {
+  let saved = [];
+  try { saved = JSON.parse(localStorage.getItem('pr.jobs.v1') || '[]'); } catch { saved = []; }
+  if (!Array.isArray(saved) || !saved.length) return;
+  let resumed = 0;
+  for (const j of saved) {
+    if (j.status !== 'queued') continue;
+    const blob = await Invoices.loadBlob(`job:${j.id}`);
+    if (!blob) continue;
+    state.jobs.push({
+      id: j.id,
+      file: new File([blob], j.name, { type: blob.type || 'image/jpeg' }),
+      name: j.name,
+      invoiceId: j.invoiceId,
+      status: 'queued',
+      rows: 0,
+    });
+    resumed++;
+  }
+  if (resumed) setTimeout(() => pump(), 600);
+}
+
 /* ------------------------------------------------------- item catalogue (CSV) */
 function setItemsLine(text, kind = '') {
   const el = $('#itemsLine');
@@ -992,10 +1036,82 @@ function openInvoice(id, { goTo = 3 } = {}) {
   if (goTo) go(goTo);
 }
 
+/** The single invoice every file appends to, when the setting is on. */
+function ensureCombinedInvoice() {
+  let inv = state.invoices.find((i) => i.id === state.combinedId);
+  if (inv) return inv;
+  inv = makeInvoice(new File([], 'فاتورة مجمعة'), 'combined');
+  inv.kind = 'image';
+  inv.url = '';
+  inv.name = 'فاتورة مجمعة';
+  inv.combined = true;
+  state.invoices.push(inv);
+  state.combinedId = inv.id;
+  state.activeId = inv.id;
+  bindActive();
+  Invoices.saveInvoice(inv);
+  return inv;
+}
+
+function jobStatusOf(inv) {
+  if (!inv.rows.length) return 'failed';
+  if (inv.skipped) return 'incomplete';
+  if (inv.rows.some((r) => !r.auto)) return 'review';
+  if (inv.rows.some((r) => !evaluateRow(r).valid)) return 'incomplete';
+  return 'done';
+}
+
+/** One file, read straight into the combined invoice. */
+async function processJob(job) {
+  const target = state.invoices.find((i) => i.id === job.invoiceId) || ensureCombinedInvoice();
+  const before = target.rows.length;
+  target.status = 'reading';
+  target.note = `بقرأ ${job.name}`;
+  renderInvoices();
+  renderBatch();
+  renderRead();
+  try {
+    if (isPdfFile(job.file)) await readPdfInvoice(target, job.file, job.name);
+    else await readSingleFile(target, job.file, job.name);
+    const added = target.rows.length - before;
+    job.rows = added;
+    job.status = added ? 'done' : 'failed';
+  } catch (err) {
+    console.error(err);
+    job.status = 'failed';
+    job.note = 'تعذّرت القراءة';
+    target.note = job.note;
+  }
+  resolveAllRows();
+  computeReconciled(target);
+  target.status = jobStatusOf(target);
+  target.name = state.jobs.length > 1 ? `فاتورة مجمعة — ${state.jobs.length} ملف` : 'فاتورة مجمعة';
+  await Invoices.saveInvoice(target);
+  Invoices.deleteBlob(`job:${job.id}`);
+  await maybeAutoSend(target);
+  if (target.id === state.activeId) { state.rows = target.rows; renderReview(); renderExport(); }
+  renderInvoices();
+  renderBatch();
+  renderRead();
+}
+
 /** Files from anywhere — picker, camera, watched folder — join one queue. */
 function enqueueFiles(files, source = 'picker') {
   const list = [...files].filter(Boolean);
   if (!list.length) return;
+  if (state.settings.combine) {
+    const target = ensureCombinedInvoice();
+    for (const file of list) {
+      const job = { id: uid(), file, name: file.name || 'ملف', invoiceId: target.id, status: 'queued', rows: 0, source };
+      state.jobs.push(job);
+      Invoices.saveBlob(`job:${job.id}`, file);
+      saveJobs();
+    }
+    renderInvoices();
+    renderBatch();
+    pump();
+    return;
+  }
   for (const file of list) {
     const inv = makeInvoice(file, source);
     state.invoices.push(inv);
@@ -1086,9 +1202,14 @@ function renderInvoices() {
 function renderBatch() {
   const bar = $('#batchBar');
   if (!bar) return;
-  const total = state.invoices.length;
-  const finished = state.invoices.filter((i) => i.status !== 'queued' && i.status !== 'reading').length;
-  const current = state.invoices.find((i) => i.status === 'reading');
+  const combine = !!state.settings.combine;
+  const total = combine ? state.jobs.length : state.invoices.length;
+  const finished = combine
+    ? state.jobs.filter((j) => j.status !== 'queued').length
+    : state.invoices.filter((i) => i.status !== 'queued' && i.status !== 'reading').length;
+  const current = combine
+    ? state.jobs.find((j) => j.status === 'reading') || state.jobs.find((j) => j.status === 'queued')
+    : state.invoices.find((i) => i.status === 'reading');
   if (!total || (!current && !state.queue.running)) {
     bar.classList.add('hidden');
     return;
@@ -1181,6 +1302,13 @@ async function pump() {
   renderBatch();
   try {
     for (;;) {
+      if (state.settings.combine) {
+        const job = state.jobs.find((j) => j.status === 'queued');
+        if (!job) break;
+        await processJob(job);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        continue;
+      }
       const next = state.invoices.find((i) => i.status === 'queued');
       if (!next) break;
       await processInvoice(next);
@@ -1252,16 +1380,16 @@ function statusOf(inv) {
   return 'done';
 }
 
-async function readSingleFile(inv) {
-  await readSource({ src: inv.file, page: 0, pages: 0, name: inv.name }, inv);
+async function readSingleFile(inv, file = inv.file, label = inv.name) {
+  await readSource({ src: file, page: 0, pages: 0, name: label }, inv);
   if (inv.id === state.activeId) { renderRows(); updateTotals(); }
 }
 
 /** Pages of one PDF are one invoice; each page is rendered, read, released. */
-async function readPdfInvoice(inv) {
+async function readPdfInvoice(inv, file = inv.file, label = inv.name) {
   if (!pdfSupported()) throw new Error('pdfjs_missing');
-  const pdf = await openPdf(inv.file);
-  inv.pages = pdf.numPages;
+  const pdf = await openPdf(file);
+  inv.pages = (inv.pages || 0) + pdf.numPages;
   inv.pagesRead = 0;
   inv.skipped = Math.max(0, pdf.numPages - Math.min(pdf.numPages, pdf.maxPages));
   try {
@@ -1270,7 +1398,7 @@ async function readPdfInvoice(inv) {
     for (let n = 1; n <= last; n++) {
       const canvas = await pdf.renderPage(n);
       try {
-        await readSource({ src: canvas, page: n, pages: pdf.numPages, name: inv.name }, inv);
+        await readSource({ src: canvas, page: n, pages: pdf.numPages, name: label }, inv);
       } finally {
         releaseCanvas(canvas);
       }
@@ -1349,7 +1477,15 @@ async function readSource(source, inv) {
     try {
       const res = await cloudRead(source, inv);
       for (const r of res.rows) push(rowFromStructured(r, source));
-      if (!inv.invoiceTotal && res.invoiceTotal) {
+      if (res.invoiceTotal && inv.combined) {
+        const sum = Number(String(inv.invoiceTotal || '0').replace(/[^\d.]/g, '')) + Number(res.invoiceTotal);
+        inv.invoiceTotal = sum.toFixed(2);
+        if (inv.id === state.activeId) {
+          state.invoiceTotal = inv.invoiceTotal;
+          const el = $('#invoiceTotal');
+          if (el) el.value = inv.invoiceTotal;
+        }
+      } else if (!inv.invoiceTotal && res.invoiceTotal) {
         inv.invoiceTotal = String(res.invoiceTotal);
         if (inv.id === state.activeId) {
           state.invoiceTotal = inv.invoiceTotal;
@@ -1433,8 +1569,8 @@ async function maybeAutoSend(inv) {
     inv.needFolder = false;
     return false;
   }
-  // On a phone the app is served by the pharmacy PC over Wi-Fi, so there is no
-  // folder to pick: the invoice goes straight to that PC instead.
+  // Served from the pharmacy PC over the network: no folder to pick, the
+  // invoice goes straight to that PC instead.
   let lanMode = false;
   try {
     lanMode = location.protocol === 'http:' && !!location.hostname
@@ -1640,9 +1776,13 @@ function confClass(field) {
 
 function rowPageChip(row) {
   const src = row.source;
-  if (!src || !src.page) return '';
-  const total = src.pages ? `/${src.pages}` : '';
-  return `<span class="page-chip" title="${escapeAttr(src.name || '')}">ص ${src.page}${total}</span>`;
+  if (!src) return '';
+  const bits = [];
+  if (src.page) bits.push(`ص ${src.page}${src.pages ? `/${src.pages}` : ''}`);
+  // in a combined invoice every row has to say which file it came from
+  if (state.settings.combine && src.name) bits.push(src.name.replace(/\.[a-z0-9]+$/i, '').slice(0, 18));
+  if (!bits.length) return '';
+  return `<span class="page-chip" title="${escapeAttr(src.name || '')}">${escapeHtml(bits.join(' · '))}</span>`;
 }
 
 function rowCard(row, i) {
@@ -2116,9 +2256,9 @@ async function copyForSystem() {
 }
 
 /**
- * One button: the invoice goes to the pharmacy PC over the Wi-Fi, and the PC
- * pastes it into the stock program. Only shown when the app is served from
- * that PC (http from a LAN address), not when it is open on the PC itself.
+ * One button: the invoice goes to the pharmacy PC over the local network, and
+ * that PC pastes it into the stock program. Shown only when the app is served
+ * from the PC (http from a LAN address), not when it runs on the PC itself.
  */
 async function sendToPc() {
   if (!state.rows.length) { showToast('لا توجد سطور'); return; }
@@ -2131,7 +2271,7 @@ async function sendToPc() {
     });
     showToast(res.ok ? `اتبعتت للكمبيوتر — ${state.rows.length} سطر` : 'الكمبيوتر مش مستجيب');
   } catch {
-    showToast('مش لاقي الكمبيوتر — اتأكد إنك على نفس الواي فاي');
+    showToast('مش لاقي الكمبيوتر — اتأكد إنك على نفس الشبكة');
   }
 }
 
@@ -2187,6 +2327,8 @@ function persist() {
 function resetAll() {
   if (!confirm('تبدأ فاتورة جديدة؟ السطور الحالية هتتمسح.')) return;
   state.invoices = [];
+  state.jobs = [];
+  state.combinedId = null;
   state.activeId = null;
   state.rows = [];
   state.invoiceTotal = '';
