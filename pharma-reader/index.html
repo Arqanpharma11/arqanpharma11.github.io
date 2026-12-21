@@ -229,6 +229,7 @@
         <button id="pcAddrSave" class="btn btn-ghost btn-sm">حفظ</button>
       </div>
       <div class="set-line" id="pcAddrLine"></div>
+      <div class="set-line" id="pcAddrEcho" dir="ltr" style="word-break:break-all"></div>
     </div>
 
     <div class="set-card hidden" id="licCodeRow">
@@ -343,27 +344,6 @@
         <button id="installBtn" class="btn btn-ghost btn-sm hidden">تثبيت</button>
       </div>
     </div>
-  </div>
-</div>
-
-<!-- where the invoice actually goes -->
-<div id="pcSheet" class="sheet hidden">
-  <div class="sheet-panel">
-    <div class="sheet-head">
-      <h3>ربط بالكمبيوتر</h3>
-      <button id="pcSheetClose" class="icon-btn" aria-label="إغلاق">✕</button>
-    </div>
-    <p class="tiny muted" style="margin:0 0 10px" id="pcSheetBody">
-      اكتب عنوان الكمبيوتر مرة واحدة. بعد كده الفاتورة تروح للكمبيوتر وتظهر على شاشته.
-    </p>
-    <label class="field-label" for="pcAddr">عنوان الكمبيوتر</label>
-    <input id="pcAddr" class="input" dir="ltr" placeholder="http://192.168.1.5:8787/" autocomplete="off" spellcheck="false">
-    <p class="tiny muted" style="margin:8px 0 0">
-      العنوان مكتوب في الشاشة السودة على الكمبيوتر. مثال: 192.168.1.5:8787
-    </p>
-    <button id="pcOpenBtn" class="btn btn-primary btn-block" style="margin-top:14px">احفظ العنوان</button>
-    <div class="tiny muted center" id="pcSheetLine" style="margin-top:8px"></div>
-    <button id="pcCopyBtn" class="btn btn-ghost btn-block" style="margin-top:8px">انسخ على الموبايل برضه</button>
   </div>
 </div>
 
