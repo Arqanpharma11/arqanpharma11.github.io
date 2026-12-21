@@ -314,7 +314,16 @@ function wireUi() {
   $('#pcPushBtn').addEventListener('click', pcPush);
   $('#licCodeCopy').addEventListener('click', copyLicCode);
   $('#pcAddrSave').addEventListener('click', savePcAddrFromInput);
-  $('#pcAddrInput').addEventListener('blur', () => renderPcAddr());
+  $('#pcAddrInput').addEventListener('input', autoSavePcAddr);
+  $('#pcAddrInput').addEventListener('blur', () => {
+    // leaving the field with something in it stores it; leaving it empty says nothing
+    const raw = ($('#pcAddrInput').value || '').trim();
+    if (raw) savePcAddrFromInput();
+    renderPcAddr();
+  });
+  $('#pcAddrInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); savePcAddrFromInput(); }
+  });
   $('#itemsImportBtn').addEventListener('click', () => $('#itemsFile').click());
   $('#itemsFile').addEventListener('change', (e) => {
     const file = e.target.files && e.target.files[0];
@@ -2686,21 +2695,48 @@ function renderPcAddr() {
   if (!input) return;
   const saved = savedPcAddr();
   if (document.activeElement !== input) input.value = saved ? saved.replace(/^https?:\/\//, '').replace(/\/$/, '') : '';
-  pcAddrLine(saved ? `العنوان المحفوظ: \u200E${saved}\u200E` : 'مفيش عنوان محفوظ — الفاتورة تروح للكمبيوتر بعد ما تكتبه');
+  pcAddrLine(saved ? 'العنوان المحفوظ' : 'مفيش عنوان محفوظ — الفاتورة تروح للكمبيوتر بعد ما تكتبه', '', saved);
+}
+
+/**
+ * It saves as he types: the moment what is in the field parses, it is stored and
+ * the line under it says what was stored. The button is reassurance, not the
+ * only way in — a big «حفظ» belonging to another card sits right above it.
+ */
+let pcAddrTimer = null;
+
+function autoSavePcAddr() {
+  clearTimeout(pcAddrTimer);
+  pcAddrTimer = setTimeout(() => {
+    const raw = ($('#pcAddrInput').value || '').trim();
+    if (!raw) return; // nothing typed yet: no message at all
+    const url = normalizePcAddr(raw);
+    if (!url) { pcAddrLine('العنوان مش مفهوم — راجعه', 'err', raw); return; }
+    if (url === savedPcAddr()) { pcAddrLine('العنوان المحفوظ', '', url); return; }
+    savePcAddr(url);
+    pcAddrLine('اتحفظ', '', url);
+  }, 500);
 }
 
 function savePcAddrFromInput() {
   const raw = ($('#pcAddrInput').value || '').trim();
+  // an empty field is not a bad address: it is an empty field, and the message
+  // has to say that, because a placeholder can look like a filled value
+  if (!raw) {
+    pcAddrLine('اكتب عنوان الكمبيوتر الأول', 'err');
+    const input = $('#pcAddrInput');
+    if (input) input.focus();
+    return '';
+  }
   const url = normalizePcAddr(raw);
   if (!url) {
-    pcAddrLine('العنوان مش مفهوم — لازم يكون زي 192.168.1.5:8787', 'err', raw);
+    pcAddrLine('العنوان مش مفهوم — راجعه', 'err', raw);
     return '';
   }
   savePcAddr(url);
   renderPcAddr();
-  // a URL inside an Arabic sentence scrambles without left-to-right marks
-  const lrm = '\u200E';
-  pcAddrLine(`اتحفظ: ${lrm}${url}${lrm}`);
+  // the URL goes on its own left-to-right line, never inside an Arabic sentence
+  pcAddrLine('اتحفظ', '', url);
   return url;
 }
 
