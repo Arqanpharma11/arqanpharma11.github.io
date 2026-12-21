@@ -1162,6 +1162,72 @@ function renderMergeBtn() {
 }
 
 /**
+ * Two rows are the same line only when everything that identifies the stock
+ * matches: the name (normalised for Arabic letter forms and diacritics), the
+ * unit, the price, the discount, the batch and the expiry. A different batch or
+ * expiry is a different batch on the shelf, so it stays a separate line.
+ */
+function rowIdentity(row) {
+  const v = (k) => String((row.fields[k] && row.fields[k].value) || '').trim();
+  const norm = (s) => s
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+  const num = (s) => (Number(String(s).replace(/[^\d.-]/g, '')) || 0).toFixed(2);
+  const name = norm(v('name'));
+  if (!name) return '';
+  return [name, norm(v('unit')), num(v('price')), num(v('discount')), norm(v('batch')), norm(v('expiry'))].join('|');
+}
+
+/**
+ * Fold identical lines into one, summing the quantity. The amount of the whole
+ * invoice must not move: if summing two quantities would change the money by
+ * even a cent, the two lines stay apart instead.
+ */
+function coalesceRows(inv) {
+  const keep = [];
+  const byKey = new Map();
+  let folded = 0;
+  for (const row of inv.rows) {
+    const valid = evaluateRow(row).valid;
+    const key = valid ? rowIdentity(row) : '';
+    if (!key) { keep.push(row); continue; }
+    const first = byKey.get(key);
+    if (!first) { byKey.set(key, row); keep.push(row); continue; }
+    const q1 = Number(String(first.fields.qty.value).replace(/[^\d.-]/g, '')) || 0;
+    const q2 = Number(String(row.fields.qty.value).replace(/[^\d.-]/g, '')) || 0;
+    const before = evaluateRow(first).amount + evaluateRow(row).amount;
+    // a printed line total is part of the row: the merged line carries the sum
+    const printed = (Number(first.printedTotal) > 0 && Number(row.printedTotal) > 0)
+      ? Number(first.printedTotal) + Number(row.printedTotal)
+      : null;
+    const probe = {
+      ...first,
+      printedTotal: printed,
+      fields: { ...first.fields, qty: { value: String(q1 + q2), confidence: 1, flags: [] } },
+    };
+    if (Math.abs(evaluateRow(probe).amount - before) > 0.005) { keep.push(row); continue; }
+    first.printedTotal = printed;
+    first.fields.qty = { value: String(q1 + q2), confidence: first.fields.qty.confidence, flags: first.fields.qty.flags };
+    const names = new Set([
+      ...(Array.isArray(first.sources) ? first.sources : (first.source && first.source.name ? [first.source.name] : [])),
+      ...(Array.isArray(row.sources) ? row.sources : (row.source && row.source.name ? [row.source.name] : [])),
+    ]);
+    first.sources = [...names];
+    first.mergedCount = (first.mergedCount || 1) + (row.mergedCount || 1);
+    folded += 1;
+  }
+  inv.rows = keep;
+  // cumulative: a later merge that folds nothing must not erase the note that
+  // lines were folded earlier
+  inv.foldedLines = (inv.foldedLines || 0) + folded;
+  return folded;
+}
+
+/**
  * «اجمع الكل في فاتورة واحدة» — for files that were already read, not only
  * while reading. Everything read and not yet sent becomes one invoice: rows
  * keep the file each one came from, and the printed total is the sum of the
@@ -1197,6 +1263,7 @@ async function mergeAllReadInvoices() {
     renderInvoices();
     return;
   }
+  coalesceRows(target);
   const files = target.mergedFrom;
   const num = (v) => Number(String(v || '').replace(/[^\d.-]/g, ''));
   const everyPrinted = files.length > 0 && files.every((m) => m.printedTotal && isFinite(num(m.printedTotal)));
@@ -1226,15 +1293,16 @@ async function mergeAllReadInvoices() {
   renderReview();
   renderExport();
   const howMany = mergedNow === 1 ? 'فاتورة واحدة' : `${ar(mergedNow)} فواتير`;
+  const folded = target.foldedLines ? ` · اتجمعت ${ar(target.foldedLines)} سطور مكررة` : '';
   if (alreadyInSystem) {
     target.waiting = true;
     target.needFolder = false;
     await Invoices.saveInvoice(target);
     renderInvoices();
-    setMergeLine(`اتجمعت ${howMany} — ${ar(target.rows.length)} سطر · جزء منها كان اتبعت للسيستم قبل كده، فمش هتتبعت لوحدها`);
+    setMergeLine(`اتجمعت ${howMany} — ${ar(target.rows.length)} سطر${folded} · جزء منها كان اتبعت للسيستم قبل كده، فمش هتتبعت لوحدها`);
   } else {
     await maybeAutoSend(target);
-    setMergeLine(`اتجمعت ${howMany} في فاتورة واحدة — ${ar(target.rows.length)} سطر${target.sent ? ' · اتبعتت مرة واحدة' : ''}`);
+    setMergeLine(`اتجمعت ${howMany} في فاتورة واحدة — ${ar(target.rows.length)} سطر${folded}${target.sent ? ' · اتبعتت مرة واحدة' : ''}`);
   }
 }
 
@@ -1267,6 +1335,7 @@ async function processJob(job) {
     job.note = 'تعذّرت القراءة';
     target.note = job.note;
   }
+  coalesceRows(target);
   resolveAllRows();
   computeReconciled(target);
   target.status = jobStatusOf(target);
@@ -1341,6 +1410,7 @@ function renderInvoices() {
     if (inv.status === 'failed' && inv.note) bits.push(inv.note);
     if (inv.kind === 'pdf' && inv.pages) bits.push(`${inv.pages} صفحة${inv.skipped ? ` — ${inv.skipped} مش مقروءة` : ''}`);
     if (inv.rows.length) bits.push(`${inv.rows.length} سطر`);
+    if (inv.foldedLines) bits.push(`اتجمعت ${ar(inv.foldedLines)} سطور مكررة`);
     if (inv.sent) bits.push(`اتبعتت ✓`);
     if (!bits.length) bits.push(`${(inv.size / 1024).toFixed(0)} ك.ب`);
     const wait = inv.waiting && !inv.sent
@@ -1968,11 +2038,21 @@ function rowPageChip(row) {
   if (src.page) bits.push(`ص ${src.page}${src.pages ? `/${src.pages}` : ''}`);
   // in a combined invoice every row has to say which file it came from
   const active = state.invoices.find((i) => i.id === state.activeId);
-  if ((state.settings.combine || (active && active.combined)) && src.name) {
-    bits.push(src.name.replace(/\.[a-z0-9]+$/i, '').slice(0, 18));
+  const showFile = state.settings.combine || (active && active.combined);
+  const files = Array.isArray(row.sources) && row.sources.length
+    ? row.sources
+    : (src.name ? [src.name] : []);
+  const chips = [];
+  if (bits.length) chips.push(`<span class="page-chip" title="${escapeAttr(src.name || '')}">${escapeHtml(bits.join(' · '))}</span>`);
+  // a folded line keeps the chip of every file it came from
+  if (showFile) {
+    for (const f of files) {
+      const label = String(f).replace(/\.[a-z0-9]+$/i, '').slice(0, 18);
+      chips.push(`<span class="page-chip" title="${escapeAttr(String(f))}">${escapeHtml(label)}</span>`);
+    }
   }
-  if (!bits.length) return '';
-  return `<span class="page-chip" title="${escapeAttr(src.name || '')}">${escapeHtml(bits.join(' · '))}</span>`;
+  if (!chips.length) return '';
+  return chips.join(' ');
 }
 
 function rowCard(row, i) {
