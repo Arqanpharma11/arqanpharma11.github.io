@@ -5,6 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0E7C66">
 <title>فارما ريدر — قراءة فواتير الأدوية</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="فارما ريدر">
 <link rel="stylesheet" href="theme.css">
 </head>
 <body>
@@ -44,6 +50,14 @@
       <h2 class="step-title">الفواتير</h2>
       <p class="step-sub">صوّر الفاتورة كاملة، والإضاءة من فوق. كل ما كانت الصورة أوضح، القراءة تطلع أدق.</p>
 
+      <button id="cameraBtn" class="add-card camera-card hidden">
+        <span class="add-icon">◎</span>
+        <span class="add-text">
+          <strong>امسح بالكاميرا</strong>
+          <small>قص الصفحة وتصحيح تلقائي</small>
+        </span>
+      </button>
+
       <button id="addBtn" class="add-card">
         <span class="add-icon">＋</span>
         <span class="add-text">
@@ -51,7 +65,9 @@
           <small>تصوير بالكاميرا أو اختيار من المعرض</small>
         </span>
       </button>
-      <input id="fileInput" type="file" accept="image/*" multiple hidden>
+      <input id="fileInput" type="file" accept="image/*,application/pdf" multiple hidden>
+
+      <div id="watchStrip" class="watch-strip hidden"></div>
 
       <div id="invoiceList" class="invoice-list"></div>
 
@@ -83,11 +99,17 @@
           <input id="invoiceTotal" class="sum-input" inputmode="decimal" placeholder="0.00">
         </div>
         <div class="sum-delta" id="sumDelta">—</div>
+        <div class="recon-chip hidden" id="reconChip">مطابقة تلقائية ✓</div>
       </div>
+
+      <div id="decisionBanner" class="decision-banner hidden"></div>
 
       <div class="review-tools">
         <span id="reviewCount" class="tiny muted">٠ سطر</span>
-        <button id="expandAllBtn" class="link-btn">إظهار كل الحقول</button>
+        <div class="tools-right">
+          <button id="copyBtnReview" class="link-btn">نسخ للسيستم</button>
+          <button id="expandAllBtn" class="link-btn">إظهار كل الحقول</button>
+        </div>
       </div>
 
       <div id="rowsList" class="rows-list"></div>
@@ -126,9 +148,11 @@
         <div class="kv"><span>عدد السطور</span><strong id="expRows">0</strong></div>
         <div class="kv"><span>مجموع السطور</span><strong id="expTotal">0.00</strong></div>
         <div class="kv"><span>سطور تحتاج مراجعة</span><strong id="expReview">0</strong></div>
+        <div class="kv"><span>مطابقة إجمالي الفاتورة</span><strong id="expRecon">—</strong></div>
       </div>
 
       <div class="spacer"></div>
+      <button id="copyBtnExport" class="btn btn-ghost btn-block">نسخ للسيستم</button>
       <button id="downloadBtn" class="btn btn-primary btn-block">تنزيل الملف</button>
       <button id="resetBtn" class="btn btn-ghost btn-block">فاتورة جديدة</button>
     </section>
@@ -166,10 +190,66 @@
     <div id="settingsMsg" class="tiny" style="margin-top:10px"></div>
     <button id="saveSettings" class="btn btn-primary btn-block" style="margin-top:14px">حفظ</button>
     <button id="testKey" class="btn btn-ghost btn-block" style="margin-top:8px">اختبار الاتصال</button>
+
+    <div class="set-card hidden" id="watchCard">
+      <div class="set-head">
+        <div>
+          <div class="set-title">مجلد المراقبة</div>
+          <div class="set-sub" id="watchName">لم يتم اختيار مجلد</div>
+        </div>
+        <label class="switch" aria-label="تشغيل المراقبة">
+          <input type="checkbox" id="watchToggle">
+          <span class="switch-track"><span class="switch-knob"></span></span>
+        </label>
+      </div>
+      <div class="set-row">
+        <span class="tiny muted" id="watchCount">0 ملف في الجلسة</span>
+        <button id="watchPickBtn" class="link-btn">اختار مجلد</button>
+      </div>
+      <div class="set-line" id="watchLine"></div>
+      <p class="tiny muted" style="margin:8px 0 0">
+        على الكمبيوتر: اختار المجلد اللي الماسح أو فلاشة الـ USB بتحفظ فيه، وأي فاتورة جديدة تتقرأ لوحدها.
+      </p>
+    </div>
+
+    <div class="set-card hidden" id="saveCard">
+      <div class="set-head">
+        <div>
+          <div class="set-title">مجلد الحفظ</div>
+          <div class="set-sub" id="saveName">لم يتم اختيار مجلد</div>
+        </div>
+        <label class="switch" aria-label="الحفظ التلقائي">
+          <input type="checkbox" id="saveToggle">
+          <span class="switch-track"><span class="switch-knob"></span></span>
+        </label>
+      </div>
+      <div class="set-row">
+        <span class="tiny muted">الفاتورة تتحفظ CSV لوحدها بعد القراءة</span>
+        <button id="savePickBtn" class="link-btn">اختار مجلد</button>
+      </div>
+      <div class="set-line" id="saveLine"></div>
+      <p class="tiny muted" style="margin:8px 0 0">
+        كل فاتورة ملف لوحدها باسم اليوم والمورد، ومن غير ما يكتب فوق ملف قديم.
+      </p>
+    </div>
+
+    <div class="set-card" id="installCard">
+      <div class="set-head">
+        <div>
+          <div class="set-title">تثبيت على الجهاز</div>
+          <div class="set-sub">يفتح من الشاشة الرئيسية زي أي برنامج</div>
+        </div>
+      </div>
+      <div class="set-row">
+        <span class="tiny muted" id="installHint"></span>
+        <button id="installBtn" class="btn btn-ghost btn-sm hidden">تثبيت</button>
+      </div>
+    </div>
   </div>
 </div>
 
 <script src="vendor/tesseract.min.js"></script>
+<script src="vendor/pdf.min.js"></script>
 <script type="module" src="app.js"></script>
 </body>
 </html>

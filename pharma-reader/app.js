@@ -4,6 +4,11 @@ import { toGray, flatField, stretch, estimateSkew } from './engine/preprocess/co
 import { extractWithGemini, DEFAULT_MODEL } from './engine/ocr/gemini.js';
 import * as Lic from './license.js';
 import * as Store from './store.js';
+import * as Watch from './watch.js';
+import { pdfToPages, pdfSupported } from './pdfpages.js';
+import { classifyRow, isReconciled, LIMITS } from './decide.js';
+import { createScanner, cameraAvailable } from './scanner.js';
+import * as Save from './save.js';
 
 /* ------------------------------------------------------------------ state */
 const FIELDS = [
@@ -24,14 +29,9 @@ const COLUMN_CHOICES = [
   ['batch', 'التشغيلة'], ['expiry', 'الصلاحية'], ['total', 'إجمالي السطر'],
 ];
 
-// Hard limits. Nothing outside these may reach the running total: a single
-// garbage multiply is what turned a bad scan into a total of -970,862,643,222,979.80.
-const LIMITS = {
-  qty: [1, 9999],
-  price: [0.01, 1000000],
-  discount: [0, 100],
-  totalCap: 1000000000,
-};
+// Hard limits live in decide.js, next to the auto-accept rules that use them.
+// Nothing outside them may reach the running total: a single garbage multiply is
+// what turned a bad scan into a total of -970,862,643,222,979.80.
 
 const state = {
   step: 1,
@@ -47,6 +47,12 @@ const state = {
   catalog: null,
   worker: null,
   busy: false,
+  reconciled: false,
+  acceptedOpen: false,
+  regroup: false,
+  watch: { available: false, on: false, name: '', count: 0, line: '', kind: '' },
+  save: { available: false, on: false, name: '', line: '', kind: '', file: '' },
+  install: { canPrompt: false, installed: false, ios: false },
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -91,7 +97,20 @@ async function boot() {
   } catch {}
 
   wireUi();
+  initInstall();
   await refreshLicense();
+  registerServiceWorker();
+  initWatch().catch((err) => console.warn('watch init', err));
+  initSave().catch((err) => console.warn('save init', err));
+}
+
+/** The installed app has to open with no network, so the shell is cached. */
+function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  const secure = location.protocol === 'https:'
+    || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+  if (!secure) return;
+  navigator.serviceWorker.register('sw.js').catch((err) => console.warn('sw', err));
 }
 
 async function refreshLicense() {
@@ -191,7 +210,17 @@ function wireUi() {
   $('#testKey').addEventListener('click', testKey);
 
   $('#addBtn').addEventListener('click', () => $('#fileInput').click());
-  $('#fileInput').addEventListener('change', (e) => addFiles([...e.target.files]));
+  $('#watchPickBtn').addEventListener('click', pickWatchFolder);
+  $('#savePickBtn').addEventListener('click', pickSaveFolder);
+  $('#saveToggle').addEventListener('change', (e) => toggleSave(e.target.checked));
+  $('#watchToggle').addEventListener('change', (e) => toggleWatch(e.target.checked));
+  $('#installBtn').addEventListener('click', doInstall);
+  initCamera();
+  $('#fileInput').addEventListener('change', (e) => {
+    addFiles([...e.target.files]);
+    // reset so picking the same file again after a new invoice still fires
+    e.target.value = '';
+  });
   $('#readBtn').addEventListener('click', () => readAll());
   $('#toReviewBtn').addEventListener('click', () => go(3));
   $('#toExportBtn').addEventListener('click', () => go(4));
@@ -203,12 +232,15 @@ function wireUi() {
     $('#expandAllBtn').textContent = all ? 'إظهار كل الحقول' : 'إخفاء الحقول الزيادة';
   });
   $('#downloadBtn').addEventListener('click', () => download());
+  $('#copyBtnReview').addEventListener('click', copyForSystem);
+  $('#copyBtnExport').addEventListener('click', copyForSystem);
   $('#resetBtn').addEventListener('click', resetAll);
 
   $('#invoiceTotal').addEventListener('input', (e) => {
     state.invoiceTotal = e.target.value;
     updateTotals();
     persist();
+    scheduleWrite();
   });
 
   $$('.tab').forEach((t) => t.addEventListener('click', () => go(Number(t.dataset.goto))));
@@ -225,6 +257,11 @@ function wireUi() {
   $('#rowsList').addEventListener('input', onFieldInput);
   $('#rowsList').addEventListener('click', onRowClick);
   $('#rowsList').addEventListener('keydown', onRowKey);
+  $('#rowsList').addEventListener('focusout', () => {
+    if (!state.regroup) return;
+    state.regroup = false;
+    setTimeout(() => { renderRows(); persist(); }, 0);
+  });
 }
 
 /* ------------------------------------------------------------------ settings */
@@ -273,53 +310,426 @@ function cloudErrorText(err) {
   return 'تعذّر الاتصال بالسحابة — رجعت للقارئ المحلي';
 }
 
+/** Re-run the auto-accept rules on a row after it changes. */
+function applyDecision(row) {
+  const d = classifyRow(row);
+  row.auto = d.auto;
+  row.autoReasons = d.reasons;
+  return row;
+}
+
 /** Turn one validated cloud line into a review row. */
-function rowFromStructured(fields) {
+function rowFromStructured(fields, source) {
   const out = {};
   for (const f of FIELDS) {
     const src = fields[f.key] || { value: '', confidence: 0, flags: ['missing'] };
     out[f.key] = { value: String(src.value ?? ''), confidence: src.confidence, flags: src.flags || [] };
   }
   out.nameEn = { value: String((fields.nameEn && fields.nameEn.value) || ''), confidence: 1, flags: [] };
-  const reviewFields = FIELDS.filter((f) => {
+  // Point the pharmacist at the field that is actually wrong. The provider
+  // lowers confidence on the whole row when one value fails validation, and
+  // flagging every cell of that row hides the one that needs the attention.
+  const flagged = FIELDS.filter((f) => (out[f.key].flags || []).some((x) => x !== 'missing')).map((f) => f.key);
+  const reviewFields = (flagged.length ? flagged : FIELDS.filter((f) => {
     const fld = out[f.key];
     if (!fld.value && f.extra) return false;
     if (!fld.value && ['name', 'qty', 'price'].includes(f.key)) return true;
     return fld.confidence < 0.75 || (fld.flags || []).length > 0;
-  }).map((f) => f.key);
-  return {
+  }).map((f) => f.key)).filter((k, i, a) => a.indexOf(k) === i);
+  return applyDecision({
     id: uid(),
     fields: out,
     printedTotal: typeof fields.printedTotal === 'number' ? fields.printedTotal : null,
     needsReview: reviewFields.length > 0,
     reviewFields,
+    source: source || null,
     catalog: state.catalog ? state.catalog.suggest(out.name.value, { code: out.code.value || null }) : null,
-  };
+  });
+}
+
+/* ------------------------------------------------------- folder watch (desktop) */
+let watcher = null;
+
+function watchWatcher() {
+  if (watcher) return watcher;
+  watcher = Watch.createWatcher({
+    onFile: onWatchedFile,
+    onStatus: (line, kind) => setWatchLine(line, kind),
+    onCount: (n) => { state.watch.count = n; renderWatch(); renderWatchStrip(); },
+  });
+  return watcher;
+}
+
+function setWatchLine(line, kind = '') {
+  state.watch.line = line || '';
+  state.watch.kind = kind || '';
+  renderWatch();
+  renderWatchStrip();
+}
+
+function renderWatch() {
+  const card = $('#watchCard');
+  if (!card) return;
+  if (!Watch.supported()) { card.classList.add('hidden'); return; }
+  card.classList.remove('hidden');
+  $('#watchName').textContent = state.watch.name || 'لم يتم اختيار مجلد';
+  $('#watchName').classList.toggle('muted', !state.watch.name);
+  $('#watchToggle').checked = !!state.watch.on;
+  $('#watchCount').textContent = state.watch.count ? `${state.watch.count} ملف في الجلسة` : '0 ملف في الجلسة';
+  const line = $('#watchLine');
+  line.textContent = state.watch.line || (state.watch.on ? 'بيراقب المجلد كل ثانيتين' : '');
+  line.className = 'set-line ' + (state.watch.kind === 'err' ? 'bad' : state.watch.kind === 'warn' ? 'warn' : '');
+  $('#watchPickBtn').textContent = state.watch.name ? 'تغيير' : 'اختار مجلد';
+}
+
+function renderWatchStrip() {
+  const strip = $('#watchStrip');
+  if (!strip) return;
+  const show = state.watch.on && Watch.supported();
+  strip.classList.toggle('hidden', !show);
+  if (!show) return;
+  strip.innerHTML = `<span class="dot-live"></span><span>مراقبة «${escapeHtml(state.watch.name)}» — ${state.watch.count} ملف</span>`;
+}
+
+async function pickWatchFolder() {
+  try {
+    const w = watchWatcher();
+    const handle = await w.pick();
+    state.watch.name = handle.name || '';
+    state.watch.on = true;
+    renderWatch();
+    const ok = await w.start();
+    state.watch.on = ok;
+    setWatchLine(ok ? 'بيراقب المجلد كل ثانيتين' : 'محتاج إذن الوصول للمجلد', ok ? 'ok' : 'warn');
+  } catch (err) {
+    if (err && err.name === 'AbortError') return; // the pharmacist closed the picker
+    console.warn('watch pick failed', err);
+    setWatchLine('مقدرتش أفتح المجلد — جرّب تاني', 'err');
+  }
+  renderWatch();
+  renderWatchStrip();
+}
+
+async function toggleWatch(on) {
+  const w = watchWatcher();
+  if (!on) {
+    w.stop();
+    state.watch.on = false;
+    Watch.saveEnabled(false);
+    setWatchLine('المراقبة متوقفة');
+    return;
+  }
+  if (!w.handle) { await pickWatchFolder(); return; }
+  const ok = await w.start(); // inside the toggle's click, so the permission prompt is allowed
+  state.watch.on = ok;
+  Watch.saveEnabled(ok);
+  setWatchLine(ok ? 'بيراقب المجلد كل ثانيتين' : 'محتاج إذن الوصول للمجلد', ok ? 'ok' : 'warn');
+}
+
+async function initWatch() {
+  state.watch.available = Watch.supported();
+  renderWatch();
+  if (!state.watch.available) return;
+  let handle = null;
+  try { handle = await Watch.loadHandle(); } catch {}
+  if (!handle) return;
+  state.watch.name = handle.name || '';
+  renderWatch();
+  if (!Watch.loadEnabled()) return;
+  const ok = await watchWatcher().attach(handle);
+  state.watch.on = ok;
+  setWatchLine(ok ? 'بيراقب المجلد كل ثانيتين' : 'اضغط المراقبة لتجديد إذن المجلد', ok ? 'ok' : 'warn');
+}
+
+/** A file the folder watcher picked up: read it now, no clicks. */
+async function onWatchedFile(file) {
+  const im = pushImage(file, { watched: true });
+  renderInvoices();
+  setWatchLine(`وصل ${file.name} — بقرأ…`, 'ok');
+  showToast(`فاتورة جديدة: ${file.name}`);
+  await enqueueRead(im);
+  if (im.status === 'done') setWatchLine(`${file.name}: ${im.rows} سطر`, 'ok');
+  else setWatchLine(`${file.name}: ${im.note || 'مقدرتش أقراها'}`, 'err');
+  renderReview();
+  renderExport();
+  persist();
+}
+
+/* ------------------------------------------------------- automatic output */
+let writer = null;
+let writeTimer = null;
+
+function outbox() {
+  if (writer) return writer;
+  writer = Save.createWriter({ onStatus: (line, kind) => setSaveLine(line, kind) });
+  return writer;
+}
+
+function setSaveLine(line, kind = '') {
+  state.save.line = line || '';
+  state.save.kind = kind || '';
+  renderSave();
+}
+
+function renderSave() {
+  const card = $('#saveCard');
+  if (!card) return;
+  if (!Save.saveSupported()) { card.classList.add('hidden'); return; }
+  card.classList.remove('hidden');
+  $('#saveName').textContent = state.save.name || 'لم يتم اختيار مجلد';
+  $('#saveName').classList.toggle('muted', !state.save.name);
+  $('#saveToggle').checked = !!state.save.on;
+  const line = $('#saveLine');
+  line.textContent = state.save.line || '';
+  line.className = 'set-line ' + (state.save.kind === 'err' ? 'bad' : state.save.kind === 'warn' ? 'warn' : '');
+  $('#savePickBtn').textContent = state.save.name ? 'تغيير' : 'اختار مجلد';
+}
+
+async function pickSaveFolder() {
+  try {
+    const w = outbox();
+    const handle = await w.pick();
+    state.save.name = handle.name || '';
+    state.save.on = true;
+    renderSave();
+    setSaveLine('الفاتورة بتتحفظ لوحدها بعد القراءة', 'ok');
+    scheduleWrite(0);
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    console.warn('save pick failed', err);
+    setSaveLine('مقدرتش أفتح المجلد — جرّب تاني', 'err');
+  }
+}
+
+async function toggleSave(on) {
+  const w = outbox();
+  if (!on) {
+    state.save.on = false;
+    Save.setOutboxEnabled(false);
+    setSaveLine('الحفظ التلقائي متوقف');
+    return;
+  }
+  if (!w.ready) { await pickSaveFolder(); return; }
+  const ok = await w.attach(w.handle, { requestPermission: true });
+  state.save.on = ok;
+  Save.setOutboxEnabled(ok);
+  setSaveLine(ok ? 'الفاتورة بتتحفظ لوحدها بعد القراءة' : 'محتاج إذن الكتابة في المجلد', ok ? 'ok' : 'warn');
+  if (ok) scheduleWrite(0);
+}
+
+async function initSave() {
+  state.save.available = Save.saveSupported();
+  renderSave();
+  if (!state.save.available) return;
+  let handle = null;
+  try { handle = await Save.loadOutboxHandle(); } catch {}
+  if (!handle) return;
+  state.save.name = handle.name || '';
+  renderSave();
+  if (!Save.outboxEnabled()) return;
+  const ok = await outbox().attach(handle);
+  state.save.on = ok;
+  setSaveLine(ok ? 'الفاتورة بتتحفظ لوحدها بعد القراءة' : 'اضغط الحفظ لتجديد إذن المجلد', ok ? 'ok' : 'warn');
+}
+
+/** The file that lands in the folder: the chosen columns, one row per item,
+ *  and a totals row that never invents a number. */
+function buildInvoiceCsv() {
+  const delim = state.delimiter === '\\t' ? '\t' : state.delimiter;
+  const head = state.columns.map((k) => COLUMN_CHOICES.find((c) => c[0] === k)?.[1] || k);
+  const lines = [head.map(csvCell).join(delim)];
+  for (const row of state.rows) {
+    lines.push(state.columns.map((k) => {
+      if (k === 'total') return csvCell(lineTotal(row).toFixed(2));
+      if (k === 'nameEn') return csvCell(row.fields.nameEn ? row.fields.nameEn.value : '');
+      return csvCell(row.fields[k] ? row.fields[k].value : '');
+    }).join(delim));
+  }
+
+  let sum = 0;
+  let incomplete = 0;
+  for (const row of state.rows) {
+    const e = evaluateRow(row);
+    if (e.valid) sum += e.amount;
+    else incomplete++;
+  }
+  // The totals row carries its own label, and the number sits next to it —
+  // never under a column heading that means something else, and never invented
+  // when a line is incomplete.
+  const cells = state.columns.map(() => '');
+  while (cells.length < 2) cells.push('');
+  cells[0] = 'الإجمالي';
+  cells[1] = incomplete === 0 ? sum.toFixed(2) : `غير مكتمل — ${incomplete} سطر ناقص`;
+  lines.push(cells.map(csvCell).join(delim));
+  return '\uFEFF' + lines.join('\r\n');
+}
+
+function scheduleWrite(delay = 700) {
+  clearTimeout(writeTimer);
+  writeTimer = setTimeout(() => { writeInvoiceNow(); }, delay);
+}
+
+async function writeInvoiceNow() {
+  if (!state.save.on || !outbox().ready) return;
+  if (!state.rows.length) return; // never write an empty invoice
+  const base = Save.invoiceFileName(new Date(), state.supplier || '');
+  try {
+    const res = await outbox().write(buildInvoiceCsv(), base);
+    if (res.ok) {
+      state.save.file = res.name;
+      setSaveLine(`اتحفظت: ${res.name}`, 'ok');
+    }
+  } catch (err) {
+    console.warn('auto write failed', err);
+    setSaveLine('تعذّر الحفظ في المجلد', 'err');
+  }
+}
+
+/* ------------------------------------------------------------------ camera */
+let scanner = null;
+
+function initCamera() {
+  const btn = $('#cameraBtn');
+  if (!btn) return;
+  if (!cameraAvailable()) { btn.classList.add('hidden'); return; }
+  btn.classList.remove('hidden');
+  btn.addEventListener('click', () => {
+    if (!scanner) {
+      scanner = createScanner({
+        onPage: async (file, meta) => {
+          const im = pushImage(file, { scanned: true });
+          im.scanPage = meta && meta.page;
+          renderInvoices();
+          await enqueueRead(im);
+          renderReview();
+          renderExport();
+          persist();
+        },
+        onError: (msg) => {
+          showToast(`${msg} — استخدم «أضف صورة فاتورة»`);
+          const input = $('#fileInput');
+          if (input) input.click();
+        },
+      });
+    }
+    scanner.open();
+  });
+}
+
+/* --------------------------------------------------------------- install as an app */
+let installPrompt = null;
+
+function isStandalone() {
+  return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
+    || navigator.standalone === true;
+}
+
+function initInstall() {
+  state.install.installed = isStandalone();
+  state.install.ios = /iPad|iPhone|iPod/.test(navigator.userAgent)
+    || (/Macintosh/.test(navigator.userAgent) && (navigator.maxTouchPoints || 0) > 1);
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    installPrompt = e;
+    state.install.canPrompt = true;
+    renderInstall();
+  });
+  window.addEventListener('appinstalled', () => {
+    state.install.installed = true;
+    installPrompt = null;
+    renderInstall();
+  });
+  try {
+    const mq = window.matchMedia('(display-mode: standalone)');
+    if (mq.addEventListener) mq.addEventListener('change', () => { state.install.installed = isStandalone(); renderInstall(); });
+  } catch {}
+  renderInstall();
+}
+
+function renderInstall() {
+  const card = $('#installCard');
+  if (!card) return;
+  if (state.install.installed) { card.classList.add('hidden'); return; }
+  card.classList.remove('hidden');
+  const btn = $('#installBtn');
+  const hint = $('#installHint');
+  if (state.install.ios) {
+    btn.classList.add('hidden');
+    hint.textContent = 'من سفاري: اضغط زر المشاركة ⬆ ثم «إضافة إلى الشاشة الرئيسية».';
+    return;
+  }
+  if (state.install.canPrompt) {
+    btn.classList.remove('hidden');
+    hint.textContent = 'يثبت على الجهاز ويفتح من غير إنترنت.';
+  } else {
+    btn.classList.add('hidden');
+    hint.textContent = 'من قائمة المتصفح ⋮ اختار «تثبيت التطبيق».';
+  }
+}
+
+async function doInstall() {
+  if (!installPrompt) return;
+  installPrompt.prompt();
+  try {
+    const choice = await installPrompt.userChoice;
+    if (choice && choice.outcome === 'accepted') state.install.installed = true;
+  } catch {}
+  installPrompt = null;
+  state.install.canPrompt = false;
+  renderInstall();
 }
 
 /* ------------------------------------------------------------------ step 1 */
+const isPdfFile = (file) => (file.type === 'application/pdf') || /\.pdf$/i.test(file.name || '');
+
+/** Every page, from every path (picker, camera, watched folder), enters here. */
+function pushImage(file, extra = {}) {
+  const pdf = isPdfFile(file);
+  const im = {
+    id: uid(),
+    file,
+    kind: pdf ? 'pdf' : 'image',
+    url: pdf ? '' : URL.createObjectURL(file),
+    name: file.name || 'صورة',
+    size: file.size,
+    status: 'queued',
+    words: 0,
+    rows: 0,
+    pages: 0,
+    pass: '',
+    note: '',
+    ...extra,
+  };
+  state.images.push(im);
+  return im;
+}
+
 function addFiles(files) {
   for (const file of files) {
-    if (!file.type.startsWith('image/')) continue;
-    state.images.push({
-      id: uid(), file, url: URL.createObjectURL(file),
-      name: file.name || 'صورة', size: file.size, status: 'queued', words: 0, rows: 0,
-    });
+    if (!file) continue;
+    if (!isPdfFile(file) && !(file.type || '').startsWith('image/')) continue;
+    pushImage(file);
   }
   renderInvoices();
 }
 
 function renderInvoices() {
   const list = $('#invoiceList');
-  list.innerHTML = state.images.map((im) => `
+  list.innerHTML = state.images.map((im) => {
+    const thumb = im.kind === 'pdf'
+      ? '<div class="invoice-thumb doc-thumb">PDF</div>'
+      : `<img class="invoice-thumb" src="${im.url}" alt="">`;
+    const extra = im.kind === 'pdf' && im.pages ? ` · ${im.pages} صفحة` : '';
+    return `
     <div class="invoice-item" data-id="${im.id}">
-      <img class="invoice-thumb" src="${im.url}" alt="">
+      ${thumb}
       <div class="invoice-meta">
         <div class="invoice-name">${escapeHtml(im.name)}</div>
-        <div class="invoice-size">${(im.size / 1024).toFixed(0)} ك.ب${im.status === 'done' ? ` — ${im.rows} سطر` : ''}</div>
+        <div class="invoice-size">${(im.size / 1024).toFixed(0)} ك.ب${extra}${im.status === 'done' ? ` — ${im.rows} سطر` : ''}</div>
       </div>
       <button class="icon-btn" data-act="remove" aria-label="حذف">✕</button>
-    </div>`).join('');
+    </div>`;
+  }).join('');
 
   list.querySelectorAll('[data-act="remove"]').forEach((b) => {
     b.addEventListener('click', (e) => {
@@ -332,6 +742,7 @@ function renderInvoices() {
   const n = state.images.length;
   $('#readBtn').disabled = n === 0;
   $('#addHint').textContent = n ? `${n} صورة جاهزة` : 'لا توجد صور بعد';
+  renderWatchStrip();
 }
 
 /* ------------------------------------------------------------------ step 2 */
@@ -401,68 +812,105 @@ async function preprocess(file) {
   return { canvas, skew };
 }
 
+/* One page at a time, whoever asked for it: the read button, the watched
+   folder, or the camera. Two readers running at once would fight over the
+   single Tesseract worker. */
+let readChain = Promise.resolve();
+
+function enqueueRead(im) {
+  readChain = readChain.then(() => readImageEntry(im)).catch((err) => console.warn('read queue', err));
+  return readChain;
+}
+
 async function readAll() {
-  if (state.busy || !state.images.length) return;
+  if (!state.images.length) return;
+  const pending = state.images.filter((im) => im.status !== 'done' && im.status !== 'reading');
+  if (!pending.length) { go(2); $('#toReviewBtn').classList.remove('hidden'); return; }
   state.busy = true;
   go(2);
   $('#toReviewBtn').classList.add('hidden');
   renderRead();
-
   try {
-    let worker = null;
-    const localWorker = async () => { if (!worker) worker = await getWorker(); return worker; };
-    const useCloud = cloudEnabled();
-    let done = 0;
-    for (const im of state.images) {
-      im.status = 'reading';
-      renderRead();
-      try {
-        let usedCloud = false;
-        if (useCloud) {
-          try {
-            const res = await extractWithGemini({ file: im.file, apiKey: state.settings.apiKey });
-            for (const r of res.rows) state.rows.push(rowFromStructured(r));
-            im.rows = res.rows.length;
-            im.words = res.meta.lines;
-            im.pass = 'gemini';
-            if (!state.invoiceTotal && res.invoiceTotal) {
-              state.invoiceTotal = String(res.invoiceTotal);
-              $('#invoiceTotal').value = state.invoiceTotal;
-            }
-            im.status = res.rows.length ? 'done' : 'failed';
-            if (!res.rows.length) im.note = 'السحابة مالقيتش سطور';
-            usedCloud = true;
-          } catch (err) {
-            console.warn('cloud read failed', err);
-            im.note = cloudErrorText(err);
-          }
-        }
-        if (!usedCloud) {
-          const res = await readOne(await localWorker(), im.file);
-          im.words = res.words;
-          im.rows = res.out.rows.length;
-          im.pass = res.pass;
-          for (const r of res.out.rows) state.rows.push(toRow(r));
-          im.status = res.out.rows.length ? 'done' : 'failed';
-          if (!res.out.rows.length) im.note = 'مالقاش سطور — جرّب صورة أوضح';
-        }
-      } catch (err) {
-        console.error(err);
-        im.status = 'failed';
-        im.note = 'تعذّرت القراءة';
-      }
-      done++;
-      $('#progressBar').style.width = `${Math.round((done / state.images.length) * 100)}%`;
-      renderRead();
-    }
-    persist();
-    $('#toReviewBtn').classList.remove('hidden');
-    if (!state.rows.length) showToast('مالقاش سطور — جرّب صورة أوضح');
+    for (const im of pending) await enqueueRead(im);
   } finally {
     state.busy = false;
+    persist();
     renderReview();
     renderExport();
+    $('#toReviewBtn').classList.remove('hidden');
+    if (!state.rows.length) showToast('مالقاش سطور — جرّب صورة أوضح');
+    scheduleWrite();
   }
+}
+
+/** Read one file (or one PDF) into the invoice. */
+async function readImageEntry(im) {
+  if (!im || im.status === 'reading' || im.status === 'done') return;
+  im.status = 'reading';
+  im.note = '';
+  renderRead();
+  try {
+    const sources = [];
+    if (im.kind === 'pdf') {
+      if (!pdfSupported()) throw new Error('pdfjs_missing');
+      const pages = await pdfToPages(im.file);
+      im.pages = pages.length;
+      for (const pg of pages) sources.push({ src: pg.canvas, page: pg.page, pages: pg.pages, name: im.name });
+      if (!sources.length) throw new Error('empty_pdf');
+    } else {
+      sources.push({ src: im.file, page: 0, pages: 0, name: im.name });
+    }
+    let added = 0;
+    for (const source of sources) {
+      added += await readSource(source, im);
+      renderRead();
+      renderRows();
+      updateTotals();
+    }
+    im.rows = added;
+    im.status = added ? 'done' : 'failed';
+    if (!added && !im.note) im.note = 'مالقاش سطور — جرّب صورة أوضح';
+    if (added) scheduleWrite();
+  } catch (err) {
+    console.error(err);
+    im.status = 'failed';
+    im.note = err && err.message === 'pdfjs_missing' ? 'قارئ PDF مش محمّل'
+      : err && err.message === 'empty_pdf' ? 'الملف فاضي'
+        : 'تعذّرت القراءة';
+  }
+  renderRead();
+  persist();
+}
+
+/** One page: cloud first when it is allowed, local otherwise. */
+async function readSource(source, im) {
+  if (cloudEnabled()) {
+    try {
+      const res = await extractWithGemini({ file: source.src, apiKey: state.settings.apiKey });
+      for (const r of res.rows) state.rows.push(rowFromStructured(r, source));
+      if (!state.invoiceTotal && res.invoiceTotal) {
+        state.invoiceTotal = String(res.invoiceTotal);
+        $('#invoiceTotal').value = state.invoiceTotal;
+      }
+      im.pass = 'gemini';
+      im.words = (im.words || 0) + (res.meta.lines || 0);
+      if (!res.rows.length) im.note = 'السحابة مالقيتش سطور';
+      return res.rows.length;
+    } catch (err) {
+      console.warn('cloud read failed', err);
+      im.note = cloudErrorText(err);
+    }
+  }
+  const worker = await getWorker();
+  const res = await readOne(worker, source.src);
+  for (const r of res.out.rows) state.rows.push(toRow(r, source));
+  im.pass = res.pass;
+  im.words = (im.words || 0) + res.words;
+  if (!state.invoiceTotal && res.out && res.out.invoiceTotal) {
+    state.invoiceTotal = String(res.out.invoiceTotal);
+    $('#invoiceTotal').value = state.invoiceTotal;
+  }
+  return res.out.rows.length;
 }
 
 async function ocrCanvas(worker, canvas) {
@@ -521,7 +969,7 @@ function renderRead() {
 }
 
 /* ------------------------------------------------------------------ rows */
-function toRow(r) {
+function toRow(r, source) {
   const fields = {};
   for (const f of FIELDS) {
     const src = r.fields[f.key];
@@ -530,13 +978,15 @@ function toRow(r) {
       : { value: '', confidence: 0, flags: ['missing'] };
   }
   fields.nameEn = { value: '', confidence: 1, flags: [] };
-  return {
+  return applyDecision({
     id: uid(),
     fields,
+    printedTotal: typeof r.printedTotal === 'number' ? r.printedTotal : null,
     needsReview: r.needsReview,
     reviewFields: r.reviewFields || [],
+    source: source || null,
     catalog: r.catalog || null,
-  };
+  });
 }
 
 /** Make a stored row safe to render, whatever shape it was saved in. */
@@ -551,20 +1001,21 @@ function normalizeStoredRow(row) {
       flags: Array.isArray(src.flags) ? src.flags : [],
     };
   }
-  return {
+  return applyDecision({
     id: row.id || uid(),
     fields,
     printedTotal: typeof row.printedTotal === 'number' ? row.printedTotal : null,
     needsReview: !!row.needsReview,
     reviewFields: Array.isArray(row.reviewFields) ? row.reviewFields : [],
+    source: row.source || null,
     catalog: row.catalog || null,
-  };
+  });
 }
 
 function addManualRow() {
   const fields = {};
   for (const f of FIELDS) fields[f.key] = { value: '', confidence: 1, flags: [] };
-  state.rows.push({ id: uid(), fields, needsReview: false, reviewFields: [], catalog: null, manual: true });
+  state.rows.push(applyDecision({ id: uid(), fields, needsReview: false, reviewFields: [], catalog: null, manual: true }));
   persist();
 }
 
@@ -589,56 +1040,119 @@ function confClass(field) {
   return 'err';
 }
 
+function rowPageChip(row) {
+  const src = row.source;
+  if (!src || !src.page) return '';
+  const total = src.pages ? `/${src.pages}` : '';
+  return `<span class="page-chip" title="${escapeAttr(src.name || '')}">ص ${src.page}${total}</span>`;
+}
+
+function rowCard(row, i) {
+  const expanded = state.expanded.has(row.id);
+  const flagged = row.reviewFields.filter((f) => f !== 'unit').length;
+  const visible = FIELDS.filter((f) => !f.extra || expanded || (row.fields[f.key] && row.fields[f.key].value));
+  const body = visible.map((f) => {
+    const field = row.fields[f.key];
+    const reason = fieldReason(field);
+    const showWhy = expanded && reason;
+    const input = `<input class="input ${f.type === 'num' ? 'num' : ''} ${confClass(field)}"
+        data-row="${row.id}" data-f="${f.key}" data-num="${f.type === 'num' ? 1 : 0}"
+        value="${escapeAttr(field.value)}" ${f.type === 'num' ? 'inputmode="decimal"' : ''}
+        placeholder="">`;
+    const why = showWhy ? `<div class="field-why ${reason[1] === 'err' ? 'err' : ''}">${reason[0]}</div>` : '';
+    return `<div class="field" data-wide="${f.wide ? 1 : 0}">
+      <label class="field-label">${f.label}</label>${input}${why}</div>`;
+  });
+
+  // name first, then numeric groups, then the extras
+  const nameField = body.shift();
+  const groups = [];
+  for (let k = 0; k < body.length; k += 3) groups.push(body.slice(k, k + 3));
+
+  const cat = row.catalog && row.catalog.best
+    ? `<button class="cat-chip" data-act="accept-cat">${escapeHtml(row.catalog.best.name)} <span class="code">${escapeHtml(row.catalog.best.code)}</span></button>`
+    : '';
+
+  const badge = row.auto
+    ? '<span class="row-ok">مقبول</span>'
+    : `<span class="row-flag">${flagged} حقل للمراجعة</span>`;
+
+  return `<div class="row-card ${row.auto ? 'accepted' : 'flagged'}" data-id="${row.id}" data-auto="${row.auto ? 1 : 0}" data-expanded="${expanded ? 1 : 0}">
+    <div class="row-head">
+      <span class="row-no">${i + 1}</span>
+      <span class="row-title">${escapeHtml(row.fields.name.value || row.fields.code.value || 'سطر بدون اسم')}</span>
+      ${rowPageChip(row)}
+      ${badge}
+      <button class="icon-btn" data-act="del" aria-label="حذف السطر">🗑</button>
+    </div>
+    <div class="row-body">
+      ${nameField}
+      ${cat}
+      ${groups.map((g) => `<div class="grid3">${g.join('')}</div>`).join('')}
+    </div>
+  </div>`;
+}
+
+/** One plain sentence about what the app decided, never an empty screen. */
+function renderDecisionBanner(exceptions, total) {
+  const el = $('#decisionBanner');
+  if (!el) return;
+  if (!total) {
+    el.className = 'decision-banner hidden';
+    el.innerHTML = '';
+    return;
+  }
+  if (!exceptions) {
+    el.className = 'decision-banner ok';
+    el.innerHTML = `<strong>كل السطور مقبولة — مفيش حاجة محتاجة مراجعة</strong>
+      <span>${total} سطر اتقروا كاملين واتطابقوا مع الحدود. راجع الإجمالي وصدّر.</span>`;
+  } else {
+    el.className = 'decision-banner warn';
+    el.innerHTML = `<strong>${exceptions} سطر محتاج مراجعة</strong>
+      <span>من ${total} سطر. الباقي اتقبل تلقائيًا ومخفي تحت «مقبولة».</span>`;
+  }
+}
+
 function renderRows() {
   const list = $('#rowsList');
   if (!state.rows.length) {
     list.innerHTML = `<div class="card"><div class="kv"><span>لا توجد سطور بعد — اقرأ فاتورة أو أضف سطر يدوي.</span></div></div>`;
     $('#reviewCount').textContent = '٠ سطر';
+    renderDecisionBanner(0, 0);
     return;
   }
-  list.innerHTML = state.rows.map((row, i) => {
-    const expanded = state.expanded.has(row.id);
-    const flagged = row.reviewFields.filter((f) => f !== 'unit').length;
-    const visible = FIELDS.filter((f) => !f.extra || expanded || (row.fields[f.key] && row.fields[f.key].value));
-    const body = visible.map((f) => {
-      const field = row.fields[f.key];
-      const reason = fieldReason(field);
-      const showWhy = expanded && reason;
-      const input = `<input class="input ${f.type === 'num' ? 'num' : ''} ${confClass(field)}"
-          data-row="${row.id}" data-f="${f.key}" data-num="${f.type === 'num' ? 1 : 0}"
-          value="${escapeAttr(field.value)}" ${f.type === 'num' ? 'inputmode="decimal"' : ''}
-          placeholder="">`;
-      const why = showWhy ? `<div class="field-why ${reason[1] === 'err' ? 'err' : ''}">${reason[0]}</div>` : '';
-      return `<div class="field" data-wide="${f.wide ? 1 : 0}">
-        <label class="field-label">${f.label}</label>${input}${why}</div>`;
+
+  const exceptions = [];
+  const accepted = [];
+  state.rows.forEach((r, i) => (r.auto ? accepted : exceptions).push({ r, i }));
+
+  const parts = [];
+  if (exceptions.length) {
+    parts.push(`<div class="group-label">تحتاج مراجعة (${exceptions.length})</div>`);
+    parts.push(exceptions.map(({ r, i }) => rowCard(r, i)).join(''));
+  }
+  if (accepted.length) {
+    parts.push(`<div class="accepted-group ${state.acceptedOpen ? 'open' : ''}">
+      <button class="accepted-head" id="acceptedToggle" aria-expanded="${state.acceptedOpen ? 'true' : 'false'}">
+        <span class="accepted-count">مقبولة ${accepted.length}</span>
+        <span class="accepted-sub">اتقبلت تلقائيًا</span>
+        <span class="accepted-chev">${state.acceptedOpen ? '▲' : '▼'}</span>
+      </button>
+      <div class="accepted-body">${accepted.map(({ r, i }) => rowCard(r, i)).join('')}</div>
+    </div>`);
+  }
+  list.innerHTML = parts.join('');
+
+  const toggle = $('#acceptedToggle');
+  if (toggle) {
+    toggle.addEventListener('click', () => {
+      state.acceptedOpen = !state.acceptedOpen;
+      renderRows();
     });
+  }
 
-    // name first, then numeric groups, then the extras
-    const nameField = body.shift();
-    const groups = [];
-    for (let k = 0; k < body.length; k += 3) groups.push(body.slice(k, k + 3));
-
-    const cat = row.catalog && row.catalog.best
-      ? `<button class="cat-chip" data-act="accept-cat">${escapeHtml(row.catalog.best.name)} <span class="code">${escapeHtml(row.catalog.best.code)}</span></button>`
-      : '';
-
-    return `<div class="row-card ${flagged ? 'flagged' : ''}" data-id="${row.id}" data-expanded="${expanded ? 1 : 0}">
-      <div class="row-head">
-        <span class="row-no">${i + 1}</span>
-        <span class="row-title">${escapeHtml(row.fields.name.value || row.fields.code.value || 'سطر بدون اسم')}</span>
-        ${flagged ? `<span class="row-flag">${flagged} حقل للمراجعة</span>` : ''}
-        <button class="icon-btn" data-act="del" aria-label="حذف السطر">🗑</button>
-      </div>
-      <div class="row-body">
-        ${nameField}
-        ${cat}
-        ${groups.map((g) => `<div class="grid3">${g.join('')}</div>`).join('')}
-      </div>
-    </div>`;
-  }).join('');
-
-  const flaggedTotal = state.rows.filter((r) => r.needsReview).length;
-  $('#reviewCount').textContent = `${state.rows.length} سطر${flaggedTotal ? ` · ${flaggedTotal} يحتاج مراجعة` : ''}`;
+  $('#reviewCount').textContent = `${state.rows.length} سطر${exceptions.length ? ` · ${exceptions.length} للمراجعة` : ' · كلها مقبولة'}`;
+  renderDecisionBanner(exceptions.length, state.rows.length);
   updateTotals();
 }
 
@@ -709,10 +1223,26 @@ function updateTotals() {
     }
   }
 
-  const flagged = state.rows.filter((r) => r.needsReview).length;
+  // The invoice is reconciled the moment its lines add up to the total printed
+  // on the paper. Incomplete lines can never reconcile, however close they look.
+  const exceptions = state.rows.filter((r) => !r.auto).length;
+  state.reconciled = isReconciled(sum, state.invoiceTotal, {
+    complete: incomplete === 0 && state.rows.length > 0,
+    rowCount: state.rows.length,
+  });
+  const chip = $('#reconChip');
+  if (chip) {
+    chip.classList.toggle('hidden', !state.reconciled);
+    chip.textContent = 'مطابقة تلقائية ✓';
+  }
   $('#expRows').textContent = state.rows.length;
   $('#expTotal').textContent = incomplete > 0 ? 'غير مكتمل' : money(sum);
-  $('#expReview').textContent = flagged;
+  $('#expReview').textContent = exceptions;
+  const expRecon = $('#expRecon');
+  if (expRecon) {
+    expRecon.textContent = state.reconciled ? 'مطابق ✓' : (incomplete > 0 ? 'غير مكتمل' : 'غير مطابق');
+    expRecon.className = state.reconciled ? 'ok-text' : '';
+  }
 }
 
 function onFieldInput(e) {
@@ -729,6 +1259,9 @@ function onFieldInput(e) {
   row.fields[key] = { value: input.value, confidence: 1, flags: [] };
   row.reviewFields = row.reviewFields.filter((f) => f !== key);
   row.needsReview = row.reviewFields.length > 0;
+  const wasAuto = row.auto;
+  applyDecision(row);
+  if (row.auto !== wasAuto) state.regroup = true;
   const card = input.closest('.row-card');
   if (key === 'name') card.querySelector('.row-title').textContent = input.value || 'سطر بدون اسم';
   input.classList.remove('warn', 'err');
@@ -754,6 +1287,7 @@ function onRowClick(e) {
       row.fields.code.flags = [];
       row.reviewFields = row.reviewFields.filter((f) => f !== 'code');
       row.needsReview = row.reviewFields.length > 0;
+      applyDecision(row);
       renderRows(); persist();
       showToast('تم اعتماد الكود');
     }
@@ -818,12 +1352,15 @@ function buildJson() {
     exportedAt: new Date().toISOString(),
     pharmacy: state.license?.payload?.pharmacy || null,
     invoiceTotal: state.invoiceTotal || null,
+    reconciled: !!state.reconciled,
     sumOfLines: state.rows.reduce((s, r) => s + lineTotal(r), 0),
     rows: state.rows.map((r) => {
       const o = {};
       for (const [k, v] of Object.entries(r.fields)) o[k] = v.value;
       o.lineTotal = lineTotal(r).toFixed(2);
       o.needsReview = r.needsReview;
+      o.autoAccepted = !!r.auto;
+      if (r.source && r.source.page) o.page = r.source.page;
       return o;
     }),
   }, null, 2);
@@ -844,6 +1381,48 @@ function download() {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   showToast('تم تنزيل الملف');
+}
+
+/* --------------------------------------------------------------- clipboard */
+const CLIP_COLUMNS = ['name', 'code', 'qty', 'unit', 'price', 'discount', 'batch', 'expiry'];
+
+/** Tabs and newlines inside a cell would break the paste, so they go. */
+function clipCell(value) {
+  return String(value ?? '').replace(/[\t\r\n]+/g, ' ').trim();
+}
+
+/** The invoice as a block of tab-separated rows: one line item per row,
+ *  ready to paste into any grid — no integration, no automation. */
+function buildClipboardTsv() {
+  return state.rows.map((row) => {
+    const cells = CLIP_COLUMNS.map((k) => clipCell(row.fields[k] ? row.fields[k].value : ''));
+    cells.push(lineTotal(row).toFixed(2));
+    return cells.join('\t');
+  }).join('\r\n');
+}
+
+async function copyForSystem() {
+  if (!state.rows.length) { showToast('لا توجد سطور للنسخ'); return; }
+  const text = buildClipboardTsv();
+  let ok = false;
+  try {
+    await navigator.clipboard.writeText(text);
+    ok = true;
+  } catch {
+    // older browsers and some permissions: fall back to a hidden textarea
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      ok = document.execCommand('copy');
+      ta.remove();
+    } catch { ok = false; }
+  }
+  showToast(ok ? `اتنسخ للسيستم — ${state.rows.length} سطر` : 'مقدرتش أنسخ — جرّب تاني');
 }
 
 /* ------------------------------------------------------------------ misc */
@@ -892,6 +1471,7 @@ function resetAll() {
   state.images = [];
   state.rows = [];
   state.invoiceTotal = '';
+  outbox().reset(); // a new invoice is a new file
   Store.clearDraft();
   renderAll();
   go(1);
