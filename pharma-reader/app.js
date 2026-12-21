@@ -142,6 +142,7 @@ async function boot() {
 
   wireUi();
   initInstall();
+  await adoptPcLicense();
   await refreshLicense();
   registerServiceWorker();
   loadMappings().then(() => { resolveAllRows(); renderRows(); }).catch((err) => console.warn('mapping', err));
@@ -2410,6 +2411,26 @@ function onLanPage() {
     return ['localhost', '127.0.0.1', '[::1]'].includes(h)
       || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h);
   } catch { return false; }
+}
+
+/**
+ * The pharmacy's licence lives on the PC, in license.txt next to the server.
+ * A phone that opens the PC's address takes the code from there instead of
+ * being asked to type it — but it still has to verify like any other code:
+ * coming from the server proves nothing about the signature.
+ */
+async function adoptPcLicense() {
+  if (onPcPage() || !onLanPage()) return;
+  try { if (localStorage.getItem('pr.license')) return; } catch { return; }
+  try {
+    const res = await fetch('/license', { cache: 'no-store' });
+    if (!res.ok) return;
+    const code = (await res.text()).trim();
+    if (!code) return;
+    const check = await Lic.verifyCode(code);
+    if (!check.ok) return;
+    Lic.saveCode(code);
+  } catch {}
 }
 
 /** What the PC's own server says about itself. Null when there is no PC. */
