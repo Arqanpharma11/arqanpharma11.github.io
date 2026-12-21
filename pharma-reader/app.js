@@ -125,6 +125,25 @@ async function boot() {
   const settings = Store.loadSettings();
   if (settings) state.settings = { ...state.settings, ...settings };
 
+  // A setup link can carry the PC address too: ?pc=10.79.28.199:8787. It is
+  // stored and stripped, so opening the link is the whole setup.
+  try {
+    const u = new URL(location.href);
+    const hashParams = new URLSearchParams(u.hash.replace(/^#/, ''));
+    const raw = u.searchParams.get('pc') || hashParams.get('pc');
+    if (raw) {
+      const addr = normalizePcAddr(raw);
+      if (addr) savePcAddr(addr);
+      u.searchParams.delete('pc');
+      if (hashParams.has('pc')) {
+        hashParams.delete('pc');
+        const rest = hashParams.toString();
+        u.hash = rest ? `#${rest}` : '';
+      }
+      history.replaceState(null, '', `${u.pathname}${u.search}${u.hash}`);
+    }
+  } catch {}
+
   // A setup link can carry the key in its fragment (#k=...). A fragment is never
   // sent to the server, so the key stays out of the published app; it is saved
   // on this device and stripped from the address bar.
@@ -2658,26 +2677,81 @@ function savePcAddr(addr) {
 }
 
 /**
- * Accepts 10.79.28.199:8787 however it comes off an Arabic keyboard: Arabic
- * digits, Persian digits, Arabic commas, thin spaces and zero-width marks are
- * all mapped or dropped before parsing. Only what still cannot parse is refused.
+ * Reads the address out of whatever the keyboard produced. An Arabic keyboard
+ * types «٫» for the dot and «٬» or «،» for separators, so nothing here depends
+ * on punctuation: every digit form is mapped to ASCII, then the digits are read
+ * in runs — four runs are the address, a fifth is the port.
  */
 function normalizePcAddr(raw) {
-  let s = String(raw || '');
-  s = s.replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660));
-  s = s.replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0));
-  // «10.79.28.199، 8787» is a port separator typed on an Arabic keyboard
-  s = s.replace(/([0-9])\s*[،,]\s*([0-9])/g, '$1:$2');
-  s = s.replace(/([0-9])\s+([0-9]{2,5})\s*$/g, '$1:$2');
-  s = s.replace(/[^0-9A-Za-z.:/_-]/g, '');
-  if (!s) return '';
-  if (!/^https?:\/\//i.test(s)) s = `http://${s}`;
-  let u;
-  try { u = new URL(s); } catch { return ''; }
-  if (!u.hostname || !u.hostname.includes('.')) return '';
-  if (!u.port) u.port = '8787';
-  if (!u.pathname.endsWith('/')) u.pathname = `${u.pathname}/`;
-  return u.href;
+  const text = String(raw || '');
+  // every Unicode decimal digit, whatever the keyboard, becomes ASCII: Number()
+  // does not read Arabic-Indic digits, so find the block's zero and subtract
+  const isDigit = (cp) => /\p{Nd}/u.test(String.fromCodePoint(cp));
+  let norm = '';
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp >= 48 && cp <= 57) { norm += ch; continue; }
+    if (!isDigit(cp)) { norm += ch; continue; }
+    let zero = cp;
+    while (zero > 0 && isDigit(zero - 1)) zero--;
+    norm += String(cp - zero);
+  }
+  const runs = norm.match(/\d+/g) || [];
+  // one unbroken run of digits is not four groups, and guessing where the dots
+  // go would store an address he never typed. Refuse it and show what arrived.
+
+  const tailPath = (() => {
+    const m = norm.match(/\/([A-Za-z0-9_\-/]*)\s*$/);
+    if (!m) return '';
+    const p = m[1].replace(/^\/+/, '').replace(/\/+$/, '');
+    return p ? `/${p}/` : '';
+  })();
+
+  if (runs.length >= 4) {
+    const octets = runs.slice(0, 4);
+    let port = '8787';
+    if (runs.length >= 5 && runs[4].length >= 2 && runs[4].length <= 5) {
+      port = runs[4];
+    } else if (runs[3].length > 3) {
+      // the port was typed straight onto the last octet: 10.79.28.1998787
+      const last = runs[3];
+      const p = last.slice(-4);
+      const octet = last.slice(0, -4);
+      if (octet.length >= 1 && octet.length <= 3) {
+        octets[3] = octet;
+        port = p;
+      }
+    }
+    const host = octets.map((o) => String(Number(o))).join('.');
+    if (!host || host.split('.').length !== 4) return '';
+    return `http://${host}:${port}${tailPath}`;
+  }
+
+  // a named host, not an address: pharmacy-pc:8787 — and only when it looks
+  // like a name (a dot, a dash or an explicit port), never a stray mixture
+  const named = norm.replace(/[^0-9A-Za-z.:\/_-]/g, '');
+  const looksNamed = /[A-Za-z]/.test(named) && /[.:-]/.test(named.split('/')[0]);
+  if (named && looksNamed) {
+    let s2 = named;
+    if (!/^https?:\/\//i.test(s2)) s2 = `http://${s2}`;
+    let u;
+    try { u = new URL(s2); } catch { return ''; }
+    if (!u.hostname) return '';
+    if (!u.port) u.port = '8787';
+    if (!u.pathname.endsWith('/')) u.pathname = `${u.pathname}/`;
+    return u.href;
+  }
+  return '';
+}
+
+/** Every non-ASCII character as U+XXXX, so a screenshot names the character. */
+function escapeNonAscii(text) {
+  let out = '';
+  for (const ch of String(text)) {
+    const cp = ch.codePointAt(0);
+    out += (cp > 0x7e || cp < 0x20) ? `U+${cp.toString(16).toUpperCase().padStart(4, '0')}` : ch;
+  }
+  return out;
 }
 
 function pcAddrLine(text, kind = '', echo = '') {
@@ -2711,7 +2785,7 @@ function autoSavePcAddr() {
     const raw = ($('#pcAddrInput').value || '').trim();
     if (!raw) return; // nothing typed yet: no message at all
     const url = normalizePcAddr(raw);
-    if (!url) { pcAddrLine('العنوان مش مفهوم — راجعه', 'err', raw); return; }
+    if (!url) { pcAddrLine('العنوان مش مفهوم — راجعه', 'err', escapeNonAscii(raw)); return; }
     if (url === savedPcAddr()) { pcAddrLine('العنوان المحفوظ', '', url); return; }
     savePcAddr(url);
     pcAddrLine('اتحفظ', '', url);
@@ -2730,7 +2804,7 @@ function savePcAddrFromInput() {
   }
   const url = normalizePcAddr(raw);
   if (!url) {
-    pcAddrLine('العنوان مش مفهوم — راجعه', 'err', raw);
+    pcAddrLine('العنوان مش مفهوم — راجعه', 'err', escapeNonAscii(raw));
     return '';
   }
   savePcAddr(url);
