@@ -258,7 +258,13 @@ function wireUi() {
   $('#itemsFile').addEventListener('change', (e) => {
     const file = e.target.files && e.target.files[0];
     e.target.value = '';
-    if (file) importItemsCsv(file);
+    if (file) previewItemsCsv(file);
+  });
+  $('#itemsConfirm').addEventListener('click', commitItemsImport);
+  $('#itemsCancel').addEventListener('click', () => {
+    pendingImport = null;
+    $('#itemsPreview').classList.add('hidden');
+    setItemsLine('اتلغى الاستيراد');
   });
   $('#mapExportBtn').addEventListener('click', exportMappingFile);
   $('#mapImportBtn').addEventListener('click', () => $('#mapFile').click());
@@ -717,32 +723,76 @@ function setItemsLine(text, kind = '') {
   el.className = 'set-line ' + (kind === 'err' ? 'bad' : kind === 'ok' ? 'ok-text' : '');
 }
 
-async function importItemsCsv(file) {
+let pendingImport = null;
+
+/** Parse the file and show it before anything is written. */
+async function previewItemsCsv(file) {
+  const panel = $('#itemsPreview');
+  const table = $('#itemsPreviewTable');
+  const meta = $('#itemsPreviewMeta');
+  const confirm = $('#itemsConfirm');
   try {
-    setItemsLine('بقرأ الملف…');
     const text = await file.text();
     const delimiter = Mapping.detectDelimiter(text);
     const rows = Mapping.parseCsv(text, delimiter);
-    if (rows.length < 2) { setItemsLine('الملف فاضي أو مش CSV مفهوم', 'err'); return; }
+    if (rows.length < 2) {
+      setItemsLine('الملف فاضي أو مش CSV مفهوم', 'err');
+      panel.classList.add('hidden');
+      return;
+    }
     const { nameIdx, codeIdx } = Mapping.guessColumns(rows);
-    const bar = $('#itemsProgress');
-    const res = await Mapping.importRows(rows, {
-      nameIdx, codeIdx,
+    const analysis = Mapping.analyzeRows(rows, { nameIdx, codeIdx });
+    pendingImport = { analysis, fileName: file.name };
+
+    const dName = { ',': 'فاصلة', ';': 'فاصلة منقوطة', '\t': 'تاب' }[delimiter] || delimiter;
+    const header = rows[0] || [];
+    meta.innerHTML = `<div><strong>${escapeHtml(file.name)}</strong> — ${ar(analysis.total)} سطر، الفاصل ${dName}</div>
+      <div class="muted">عمود الاسم: «${escapeHtml(header[nameIdx] || '—')}» · عمود الكود: «${escapeHtml(header[codeIdx] || '—')}»</div>
+      <div>${ar(analysis.items.length)} صنف هيتحمّل${analysis.skipped.length ? ` · ${ar(analysis.skipped.length)} سطر هيتخطى (${Object.entries(analysis.reasons).map(([r, n]) => `${escapeHtml(r)}: ${ar(n)}`).join(' · ')})` : ''}</div>`;
+
+    table.innerHTML = '<tr><th>#</th><th>الاسم</th><th>الكود</th><th></th></tr>' + analysis.preview.map((r) => `
+      <tr class="${r.bad ? 'bad' : ''}"><td>${ar(r.line)}</td><td>${escapeHtml(r.name || '—')}</td><td>${escapeHtml(r.code || '—')}</td>
+      <td>${r.bad ? `<span class="preview-bad">${escapeHtml(r.reason)}</span>` : ''}</td></tr>`).join('');
+
+    confirm.textContent = `استيراد ${ar(analysis.items.length)} صنف`;
+    confirm.disabled = analysis.items.length === 0;
+    panel.classList.remove('hidden');
+    setItemsLine(analysis.items.length ? 'راجع أول ١٠ سطور وبعدين استورد' : 'مفيش صفوف صالحة في الملف', analysis.items.length ? '' : 'err');
+  } catch (err) {
+    console.warn('items preview', err);
+    setItemsLine('تعذّر قراءة الملف', 'err');
+  }
+}
+
+async function commitItemsImport() {
+  if (!pendingImport) return;
+  const { analysis } = pendingImport;
+  const bar = $('#itemsProgress');
+  const confirm = $('#itemsConfirm');
+  confirm.disabled = true;
+  try {
+    const res = await Mapping.commitItems(analysis.items, {
       onProgress: ({ imported, total }) => {
         const pct = Math.round((imported / Math.max(1, total)) * 100);
         if (bar) bar.style.width = `${pct}%`;
-        setItemsLine(`جاري الاستيراد… ${imported} من ${total}`);
+        setItemsLine(`جاري الاستيراد… ${ar(imported)} من ${ar(total)}`);
       },
     });
     if (bar) bar.style.width = '100%';
     await loadMappings();
     resolveAllRows();
     renderRows();
-    setItemsLine(`اتحمّل ${res.imported} صنف من الملف (${res.skipped} سطر اتخطى)`, 'ok');
-    showToast(`أصناف الصيدلية: ${res.imported} صنف`);
+    const skipped = analysis.skipped.length
+      ? ` · اتخطى ${ar(analysis.skipped.length)} (${Object.entries(analysis.reasons).map(([r, n]) => `${escapeHtml(r)}: ${ar(n)}`).join(' · ')})`
+      : '';
+    setItemsLine(`اتحمّل ${ar(res.imported)} صنف${skipped}`, 'ok');
+    showToast(`أصناف الصيدلية: ${ar(res.imported)} صنف`);
+    $('#itemsPreview').classList.add('hidden');
+    pendingImport = null;
   } catch (err) {
     console.warn('items import', err);
     setItemsLine('تعذّر استيراد الملف', 'err');
+    confirm.disabled = false;
   }
 }
 
@@ -973,6 +1023,8 @@ function renderInvoices() {
         : '<div class="invoice-thumb doc-thumb">IMG</div>');
     const active = inv.id === state.activeId ? ' active' : '';
     const bits = [];
+    // a refused invoice has to say why on the card: a red chip alone is a dead end
+    if (inv.status === 'failed' && inv.note) bits.push(inv.note);
     if (inv.kind === 'pdf' && inv.pages) bits.push(`${inv.pages} صفحة${inv.skipped ? ` — ${inv.skipped} مش مقروءة` : ''}`);
     if (inv.rows.length) bits.push(`${inv.rows.length} سطر`);
     if (inv.sent) bits.push(`اتبعتت ✓`);
@@ -984,7 +1036,7 @@ function renderInvoices() {
       ${thumb}
       <div class="invoice-meta">
         <div class="invoice-name">${i + 1}. ${escapeHtml(inv.name)}</div>
-        <div class="invoice-size">${bits.join(' · ')}</div>
+        <div class="invoice-size${inv.status === 'failed' ? ' failed-reason' : ''}">${bits.join(' · ')}</div>
       </div>
       ${wait}
       <span class="status-chip ${inv.status}">${STATUS_LABEL[inv.status] || inv.status}</span>
