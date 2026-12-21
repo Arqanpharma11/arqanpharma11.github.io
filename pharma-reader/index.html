@@ -31,7 +31,10 @@
 <div id="app" class="app hidden">
   <header class="topbar">
     <div class="brand"><span class="brand-mark">ف</span><span>فارما ريدر</span></div>
-    <button id="licChip" class="lic-chip" title="حالة الترخيص"></button>
+    <div class="top-actions">
+      <button id="licChip" class="lic-chip" title="حالة الترخيص"></button>
+      <button id="settingsBtn" class="icon-btn" aria-label="الإعدادات">⚙</button>
+    </div>
   </header>
 
   <main id="main">
@@ -138,6 +141,32 @@
     <button class="tab" data-goto="3"><span class="tab-ico">✓</span><span>المراجعة</span></button>
     <button class="tab" data-goto="4"><span class="tab-ico">⤓</span><span>التصدير</span></button>
   </nav>
+</div>
+
+<!-- settings sheet -->
+<div id="settingsSheet" class="sheet hidden">
+  <div class="sheet-panel">
+    <div class="sheet-head">
+      <h3>الإعدادات</h3>
+      <button id="closeSettings" class="icon-btn" aria-label="إغلاق">✕</button>
+    </div>
+
+    <label class="field-label">قارئ الفاتورة</label>
+    <div class="seg" id="readerSeg">
+      <button data-reader="auto" class="seg-btn">تلقائي</button>
+      <button data-reader="gemini" class="seg-btn">سحابي</button>
+      <button data-reader="local" class="seg-btn">محلي</button>
+    </div>
+    <p class="tiny muted" style="margin:8px 0 0">التلقائي يستخدم السحابة لو فيه مفتاح، والمحلي (Tesseract) شغال من غير إنترنت.</p>
+
+    <label class="field-label mt" for="apiKey">مفتاح Gemini</label>
+    <input id="apiKey" class="input" type="password" dir="ltr" placeholder="AIza..." autocomplete="off" spellcheck="false">
+    <p class="tiny muted" style="margin:8px 0 0">المفتاح بيتخزن على الجهاز ده بس، ومش بيتبعت لأي حد غير جوجل.</p>
+
+    <div id="settingsMsg" class="tiny" style="margin-top:10px"></div>
+    <button id="saveSettings" class="btn btn-primary btn-block" style="margin-top:14px">حفظ</button>
+    <button id="testKey" class="btn btn-ghost btn-block" style="margin-top:8px">اختبار الاتصال</button>
+  </div>
 </div>
 
 <script src="vendor/tesseract.min.js"></script>

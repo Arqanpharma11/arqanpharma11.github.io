@@ -29,6 +29,16 @@ export function clearDraft() {
   localStorage.removeItem(LS_DRAFT);
 }
 
+const LS_SETTINGS = 'pr.settings.v1';
+
+export function loadSettings() {
+  try { return JSON.parse(localStorage.getItem(LS_SETTINGS) || 'null'); } catch { return null; }
+}
+
+export function saveSettings(settings) {
+  try { localStorage.setItem(LS_SETTINGS, JSON.stringify(settings)); return true; } catch { return false; }
+}
+
 export function saveColumns(cols) {
   try { localStorage.setItem(LS_COLS, JSON.stringify(cols)); } catch {}
 }

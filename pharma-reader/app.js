@@ -1,6 +1,7 @@
 import { extractInvoice } from './engine/index.js';
 import { createCatalog } from './engine/catalog/index.js';
 import { toGray, flatField, stretch, estimateSkew } from './engine/preprocess/core.js';
+import { extractWithGemini, DEFAULT_MODEL } from './engine/ocr/gemini.js';
 import * as Lic from './license.js';
 import * as Store from './store.js';
 
@@ -18,10 +19,19 @@ const FIELDS = [
 ];
 
 const COLUMN_CHOICES = [
-  ['name', 'اسم الصنف'], ['code', 'الكود'], ['qty', 'الكمية'], ['unit', 'الوحدة'],
-  ['price', 'السعر'], ['discount', 'الخصم'], ['bonus', 'البونص'], ['batch', 'التشغيلة'],
-  ['expiry', 'الصلاحية'], ['total', 'إجمالي السطر'],
+  ['name', 'اسم الصنف'], ['nameEn', 'الاسم بالإنجليزية'], ['code', 'الكود'], ['qty', 'الكمية'],
+  ['unit', 'الوحدة'], ['price', 'السعر'], ['discount', 'الخصم'], ['bonus', 'البونص'],
+  ['batch', 'التشغيلة'], ['expiry', 'الصلاحية'], ['total', 'إجمالي السطر'],
 ];
+
+// Hard limits. Nothing outside these may reach the running total: a single
+// garbage multiply is what turned a bad scan into a total of -970,862,643,222,979.80.
+const LIMITS = {
+  qty: [1, 9999],
+  price: [0.01, 1000000],
+  discount: [0, 100],
+  totalCap: 1000000000,
+};
 
 const state = {
   step: 1,
@@ -33,6 +43,7 @@ const state = {
   delimiter: ',',
   expanded: new Set(),
   license: null,
+  settings: { apiKey: '', reader: 'auto' },
   catalog: null,
   worker: null,
   busy: false,
@@ -61,6 +72,8 @@ async function boot() {
   }
   const cols = Store.loadColumns();
   if (cols) state.columns = cols;
+  const settings = Store.loadSettings();
+  if (settings) state.settings = { ...state.settings, ...settings };
 
   wireUi();
   await refreshLicense();
@@ -144,6 +157,24 @@ function wireUi() {
     showToast(`${st.payload.pharmacy} — باقي ${left} يوم`);
   });
 
+  $('#settingsBtn').addEventListener('click', openSettings);
+  $('#closeSettings').addEventListener('click', () => $('#settingsSheet').classList.add('hidden'));
+  $('#settingsSheet').addEventListener('click', (e) => {
+    if (e.target.id === 'settingsSheet') $('#settingsSheet').classList.add('hidden');
+  });
+  $('#readerSeg').addEventListener('click', (e) => {
+    const b = e.target.closest('.seg-btn');
+    if (!b) return;
+    state.settings.reader = b.dataset.reader;
+    renderSettings();
+  });
+  $('#saveSettings').addEventListener('click', () => {
+    state.settings.apiKey = $('#apiKey').value.trim();
+    Store.saveSettings(state.settings);
+    setSettingsMsg('تم الحفظ', true);
+  });
+  $('#testKey').addEventListener('click', testKey);
+
   $('#addBtn').addEventListener('click', () => $('#fileInput').click());
   $('#fileInput').addEventListener('change', (e) => addFiles([...e.target.files]));
   $('#readBtn').addEventListener('click', () => readAll());
@@ -179,6 +210,75 @@ function wireUi() {
   $('#rowsList').addEventListener('input', onFieldInput);
   $('#rowsList').addEventListener('click', onRowClick);
   $('#rowsList').addEventListener('keydown', onRowKey);
+}
+
+/* ------------------------------------------------------------------ settings */
+function openSettings() {
+  $('#apiKey').value = state.settings.apiKey || '';
+  setSettingsMsg('');
+  renderSettings();
+  $('#settingsSheet').classList.remove('hidden');
+}
+
+function renderSettings() {
+  const reader = state.settings.reader || 'auto';
+  $$('#readerSeg .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.reader === reader));
+  $('#apiKey').placeholder = state.settings.apiKey
+    ? 'المفتاح محفوظ — الصق مفتاح جديد لتغييره' : 'AIza...';
+}
+
+function setSettingsMsg(text, ok = false) {
+  const el = $('#settingsMsg');
+  el.textContent = text;
+  el.className = 'tiny ' + (text ? (ok ? 'settings-ok' : 'settings-bad') : '');
+}
+
+async function testKey() {
+  const key = $('#apiKey').value.trim() || state.settings.apiKey;
+  if (!key) { setSettingsMsg('الصق المفتاح الأول'); return; }
+  setSettingsMsg('بجرّب…');
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`);
+    if (res.ok) setSettingsMsg('المفتاح شغال', true);
+    else if (res.status === 400 || res.status === 403) setSettingsMsg('المفتاح غير صحيح');
+    else setSettingsMsg(`رد غير متوقع من جوجل (${res.status})`);
+  } catch {
+    setSettingsMsg('مش قادر يوصل للإنترنت');
+  }
+}
+
+const cloudEnabled = () =>
+  state.settings.reader !== 'local' && !!state.settings.apiKey && navigator.onLine;
+
+function cloudErrorText(err) {
+  const status = err && err.status;
+  if (status === 400 || status === 403) return 'المفتاح غير صحيح — رجعت للقارئ المحلي';
+  if (status === 429) return 'تجاوز حد الاستخدام — رجعت للقارئ المحلي';
+  if (err && err.message === 'gemini_bad_json') return 'رد السحابة غير مفهوم — رجعت للقارئ المحلي';
+  return 'تعذّر الاتصال بالسحابة — رجعت للقارئ المحلي';
+}
+
+/** Turn one validated cloud line into a review row. */
+function rowFromStructured(fields) {
+  const out = {};
+  for (const f of FIELDS) {
+    const src = fields[f.key] || { value: '', confidence: 0, flags: ['missing'] };
+    out[f.key] = { value: String(src.value ?? ''), confidence: src.confidence, flags: src.flags || [] };
+  }
+  out.nameEn = { value: String((fields.nameEn && fields.nameEn.value) || ''), confidence: 1, flags: [] };
+  const reviewFields = FIELDS.filter((f) => {
+    const fld = out[f.key];
+    if (!fld.value && f.extra) return false;
+    if (!fld.value && ['name', 'qty', 'price'].includes(f.key)) return true;
+    return fld.confidence < 0.75 || (fld.flags || []).length > 0;
+  }).map((f) => f.key);
+  return {
+    id: uid(),
+    fields: out,
+    needsReview: reviewFields.length > 0,
+    reviewFields,
+    catalog: state.catalog ? state.catalog.suggest(out.name.value, { code: out.code.value || null }) : null,
+  };
 }
 
 /* ------------------------------------------------------------------ step 1 */
@@ -293,19 +393,43 @@ async function readAll() {
   renderRead();
 
   try {
-    const worker = await getWorker();
+    let worker = null;
+    const localWorker = async () => { if (!worker) worker = await getWorker(); return worker; };
+    const useCloud = cloudEnabled();
     let done = 0;
     for (const im of state.images) {
       im.status = 'reading';
       renderRead();
       try {
-        const res = await readOne(worker, im.file);
-        im.words = res.words;
-        im.rows = res.out.rows.length;
-        im.pass = res.pass;
-        for (const r of res.out.rows) state.rows.push(toRow(r));
-        im.status = res.out.rows.length ? 'done' : 'failed';
-        if (!res.out.rows.length) im.note = 'مالقاش سطور — جرّب صورة أوضح';
+        let usedCloud = false;
+        if (useCloud) {
+          try {
+            const res = await extractWithGemini({ file: im.file, apiKey: state.settings.apiKey });
+            for (const r of res.rows) state.rows.push(rowFromStructured(r));
+            im.rows = res.rows.length;
+            im.words = res.meta.lines;
+            im.pass = 'gemini';
+            if (!state.invoiceTotal && res.invoiceTotal) {
+              state.invoiceTotal = String(res.invoiceTotal);
+              $('#invoiceTotal').value = state.invoiceTotal;
+            }
+            im.status = res.rows.length ? 'done' : 'failed';
+            if (!res.rows.length) im.note = 'السحابة مالقيتش سطور';
+            usedCloud = true;
+          } catch (err) {
+            console.warn('cloud read failed', err);
+            im.note = cloudErrorText(err);
+          }
+        }
+        if (!usedCloud) {
+          const res = await readOne(await localWorker(), im.file);
+          im.words = res.words;
+          im.rows = res.out.rows.length;
+          im.pass = res.pass;
+          for (const r of res.out.rows) state.rows.push(toRow(r));
+          im.status = res.out.rows.length ? 'done' : 'failed';
+          if (!res.out.rows.length) im.note = 'مالقاش سطور — جرّب صورة أوضح';
+        }
       } catch (err) {
         console.error(err);
         im.status = 'failed';
@@ -369,7 +493,8 @@ function renderRead() {
     const cls = im.status === 'done' ? 'done' : im.status === 'failed' ? 'failed' : '';
     const stat = im.status === 'queued' ? 'في الانتظار'
       : im.status === 'reading' ? 'جاري القراءة…'
-      : im.status === 'failed' ? (im.note || 'فشلت') : `${im.words} كلمة · ${im.rows} سطر`;
+      : im.status === 'failed' ? (im.note || 'فشلت')
+      : `${im.pass === 'gemini' ? 'سحابي' : 'محلي'} · ${im.rows} سطر`;
     return `<div class="read-item ${cls}"><span class="dot"></span>
       <span>${escapeHtml(im.name)}</span><span class="stat">${stat}</span></div>`;
   }).join('');
@@ -388,6 +513,7 @@ function toRow(r) {
       ? { value: src.value === null ? '' : String(src.value), confidence: src.confidence, flags: src.flags || [] }
       : { value: '', confidence: 0, flags: ['missing'] };
   }
+  fields.nameEn = { value: '', confidence: 1, flags: [] };
   return {
     id: uid(),
     fields,
@@ -482,7 +608,7 @@ function renderRows() {
     return `<div class="row-card ${flagged ? 'flagged' : ''}" data-id="${row.id}" data-expanded="${expanded ? 1 : 0}">
       <div class="row-head">
         <span class="row-no">${i + 1}</span>
-        <span class="row-title">${escapeHtml(row.fields.name.value || 'سطر بدون اسم')}</span>
+        <span class="row-title">${escapeHtml(row.fields.name.value || row.fields.code.value || 'سطر بدون اسم')}</span>
         ${flagged ? `<span class="row-flag">${flagged} حقل للمراجعة</span>` : ''}
         <button class="icon-btn" data-act="del" aria-label="حذف السطر">🗑</button>
       </div>
@@ -499,41 +625,85 @@ function renderRows() {
   updateTotals();
 }
 
+/**
+ * Decide whether a row may contribute to the running total.
+ * A row counts only if it has a name and every number is inside its limit;
+ * anything else is "incomplete" and the total says so instead of printing a
+ * number that looks like a bug.
+ */
+function evaluateRow(row) {
+  const name = String(row.fields.name.value || '').trim();
+  const qtyRaw = String(row.fields.qty.value ?? '').trim();
+  const priceRaw = String(row.fields.price.value ?? '').trim();
+  const discRaw = String(row.fields.discount.value ?? '').trim();
+  const q = qtyRaw === '' ? NaN : Number(qtyRaw);
+  const p = priceRaw === '' ? NaN : Number(priceRaw);
+  const d = discRaw === '' ? 0 : Number(discRaw);
+  const problems = [];
+  if (name.length < 2) problems.push('no_name');
+  if (!isFinite(q) || q < LIMITS.qty[0] || q > LIMITS.qty[1]) problems.push('qty');
+  if (!isFinite(p) || p < LIMITS.price[0] || p > LIMITS.price[1]) problems.push('price');
+  if (!isFinite(d) || d < LIMITS.discount[0] || d > LIMITS.discount[1]) problems.push('discount');
+  const amount = problems.length ? 0 : q * p * (1 - d / 100);
+  return { amount, valid: problems.length === 0 && amount <= LIMITS.totalCap, problems };
+}
+
 function lineTotal(row) {
-  const q = Number(row.fields.qty.value);
-  const p = Number(row.fields.price.value);
-  const d = Number(row.fields.discount.value) || 0;
-  if (!isFinite(q) || !isFinite(p)) return 0;
-  return q * p * (1 - d / 100);
+  return evaluateRow(row).amount;
 }
 
 function updateTotals() {
-  const sum = state.rows.reduce((s, r) => s + lineTotal(r), 0);
-  $('#sumLines').textContent = money(sum);
-  const printed = Number(String(state.invoiceTotal).replace(/[^\d.]/g, ''));
+  let sum = 0, validRows = 0, incomplete = 0;
+  for (const row of state.rows) {
+    const e = evaluateRow(row);
+    if (e.valid) { sum += e.amount; validRows++; } else incomplete++;
+  }
   const delta = $('#sumDelta');
-  if (!state.invoiceTotal || !isFinite(printed) || printed === 0) {
+  const printed = Number(String(state.invoiceTotal).replace(/[^\d.]/g, ''));
+
+  if (incomplete > 0) {
+    // never print a number here: with incomplete lines any sum is a guess
+    $('#sumLines').textContent = '—';
+    delta.className = 'sum-delta bad';
+    delta.textContent = `المجموع غير مكتمل — ${incomplete} من ${state.rows.length} سطر ناقص أو غير صالح`;
+  } else if (!state.rows.length) {
+    $('#sumLines').textContent = '0.00';
     delta.className = 'sum-delta';
-    delta.textContent = 'اكتب إجمالي الفاتورة للمطابقة';
+    delta.textContent = 'لا توجد سطور';
   } else {
-    const diff = sum - printed;
-    if (Math.abs(diff) < 0.02) {
-      delta.className = 'sum-delta ok';
-      delta.textContent = 'المجموع مطابق لإجمالي الفاتورة ✓';
-    } else {
+    $('#sumLines').textContent = money(sum);
+    if (!state.invoiceTotal || !isFinite(printed) || printed === 0) {
+      delta.className = 'sum-delta';
+      delta.textContent = 'اكتب إجمالي الفاتورة للمطابقة';
+    } else if (printed < 0) {
       delta.className = 'sum-delta bad';
-      delta.textContent = `فرق ${money(Math.abs(diff))} ${diff > 0 ? '(المجموع أكبر)' : '(المجموع أقل)'}`;
+      delta.textContent = 'إجمالي الفاتورة لا يكون سالبًا';
+    } else {
+      const diff = sum - printed;
+      if (Math.abs(diff) < 0.02) {
+        delta.className = 'sum-delta ok';
+        delta.textContent = 'المجموع مطابق لإجمالي الفاتورة ✓';
+      } else {
+        delta.className = 'sum-delta bad';
+        delta.textContent = `فرق ${money(Math.abs(diff))} ${diff > 0 ? '(المجموع أكبر)' : '(المجموع أقل)'}`;
+      }
     }
   }
+
   const flagged = state.rows.filter((r) => r.needsReview).length;
   $('#expRows').textContent = state.rows.length;
-  $('#expTotal').textContent = money(sum);
+  $('#expTotal').textContent = incomplete > 0 ? 'غير مكتمل' : money(sum);
   $('#expReview').textContent = flagged;
 }
 
 function onFieldInput(e) {
   const input = e.target.closest('.input');
   if (!input) return;
+  if (input.dataset.num === '1') {
+    // keep a numeric field numeric; pasted or OCR'd text has no business here
+    const cleaned = input.value.replace(/[^\d.]/g, '').replace(/(\..*)\./g, '$1');
+    if (cleaned !== input.value) input.value = cleaned;
+  }
   const row = state.rows.find((r) => r.id === input.dataset.row);
   if (!row) return;
   const key = input.dataset.f;
@@ -586,7 +756,9 @@ function onRowKey(e) {
 /* ------------------------------------------------------------------ step 4 */
 function renderExport() {
   const picker = $('#columnPicker');
-  picker.innerHTML = COLUMN_CHOICES.map(([k, label]) =>
+  const hasEn = state.rows.some((r) => r.fields.nameEn && r.fields.nameEn.value);
+  const choices = COLUMN_CHOICES.filter(([k]) => k !== 'nameEn' || hasEn);
+  picker.innerHTML = choices.map(([k, label]) =>
     `<button class="chip ${state.columns.includes(k) ? 'on' : ''}" data-col="${k}">${label}</button>`).join('');
   picker.querySelectorAll('[data-col]').forEach((b) => {
     b.addEventListener('click', () => {
@@ -615,6 +787,7 @@ function buildCsv() {
   for (const row of state.rows) {
     lines.push(state.columns.map((k) => {
       if (k === 'total') return csvCell(lineTotal(row).toFixed(2));
+      if (k === 'nameEn') return csvCell(row.fields.nameEn ? row.fields.nameEn.value : '');
       return csvCell(row.fields[k] ? row.fields[k].value : '');
     }).join(delim));
   }
