@@ -292,6 +292,18 @@ function wireUi() {
   $('#downloadBtn').addEventListener('click', () => download());
   $('#copyBtnReview').addEventListener('click', copyForSystem);
   $('#copyBtnExport').addEventListener('click', copyForSystem);
+  const sp = $('#sendPcBtn');
+  if (sp) {
+    let lan = false;
+    try {
+      lan = location.protocol === 'http:' && !!location.hostname
+        && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1';
+    } catch {}
+    if (lan) {
+      sp.classList.remove('hidden');
+      sp.addEventListener('click', sendToPc);
+    }
+  }
   $('#resetBtn').addEventListener('click', resetAll);
 
   $('#invoiceTotal').addEventListener('input', (e) => {
@@ -1421,7 +1433,14 @@ async function maybeAutoSend(inv) {
     inv.needFolder = false;
     return false;
   }
-  if (!state.save.on || !outbox().ready) {
+  // On a phone the app is served by the pharmacy PC over Wi-Fi, so there is no
+  // folder to pick: the invoice goes straight to that PC instead.
+  let lanMode = false;
+  try {
+    lanMode = location.protocol === 'http:' && !!location.hostname
+      && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1';
+  } catch {}
+  if (!lanMode && (!state.save.on || !outbox().ready)) {
     inv.waiting = true;
     inv.needFolder = true;
     return false;
@@ -2094,6 +2113,26 @@ async function copyForSystem() {
     } catch { ok = false; }
   }
   showToast(ok ? `اتنسخ للسيستم — ${state.rows.length} سطر` : 'مقدرتش أنسخ — جرّب تاني');
+}
+
+/**
+ * One button: the invoice goes to the pharmacy PC over the Wi-Fi, and the PC
+ * pastes it into the stock program. Only shown when the app is served from
+ * that PC (http from a LAN address), not when it is open on the PC itself.
+ */
+async function sendToPc() {
+  if (!state.rows.length) { showToast('لا توجد سطور'); return; }
+  const body = buildClipboardTsv();
+  try {
+    const res = await fetch('/upload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/csv;charset=utf-8' },
+      body,
+    });
+    showToast(res.ok ? `اتبعتت للكمبيوتر — ${state.rows.length} سطر` : 'الكمبيوتر مش مستجيب');
+  } catch {
+    showToast('مش لاقي الكمبيوتر — اتأكد إنك على نفس الواي فاي');
+  }
 }
 
 /* ------------------------------------------------------------------ misc */
