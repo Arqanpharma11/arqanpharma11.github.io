@@ -217,6 +217,31 @@
     <button id="saveSettings" class="btn btn-primary btn-block" style="margin-top:14px">حفظ</button>
     <button id="testKey" class="btn btn-ghost btn-block" style="margin-top:8px">اختبار الاتصال</button>
 
+    <div class="set-card">
+      <div class="set-head">
+        <div>
+          <div class="set-title">عنوان الكمبيوتر</div>
+          <div class="set-sub">عنوان البرنامج على الكمبيوتر — تكتبه مرة واحدة</div>
+        </div>
+      </div>
+      <div class="set-row">
+        <input id="pcAddrInput" class="input" dir="ltr" placeholder="192.168.1.5:8787" autocomplete="off" spellcheck="false" style="flex:1">
+        <button id="pcAddrSave" class="btn btn-ghost btn-sm">حفظ</button>
+      </div>
+      <div class="set-line" id="pcAddrLine"></div>
+    </div>
+
+    <div class="set-card hidden" id="licCodeRow">
+      <div class="set-head">
+        <div>
+          <div class="set-title">كود التفعيل</div>
+          <div class="set-sub">كود التفعيل بتاع الجهاز ده</div>
+        </div>
+        <button id="licCodeCopy" class="link-btn">نسخ</button>
+      </div>
+      <div class="set-line" id="licCodeValue" dir="ltr" style="word-break:break-all"></div>
+    </div>
+
     <div class="set-card hidden" id="watchCard">
       <div class="set-head">
         <div>
@@ -325,19 +350,19 @@
 <div id="pcSheet" class="sheet hidden">
   <div class="sheet-panel">
     <div class="sheet-head">
-      <h3>الفاتورة على الكمبيوتر</h3>
+      <h3>ربط بالكمبيوتر</h3>
       <button id="pcSheetClose" class="icon-btn" aria-label="إغلاق">✕</button>
     </div>
     <p class="tiny muted" style="margin:0 0 10px" id="pcSheetBody">
-      النسخ بيحصل على الجهاز اللي في إيدك، والكمبيوتر مش بيشوفه. عشان الفاتورة توصل للكمبيوتر، افتح البرنامج
-      من عنوان الكمبيوتر نفسه، وبعدها دوس «ابعت للكمبيوتر».
+      اكتب عنوان الكمبيوتر مرة واحدة. بعد كده الفاتورة تروح للكمبيوتر وتظهر على شاشته.
     </p>
     <label class="field-label" for="pcAddr">عنوان الكمبيوتر</label>
     <input id="pcAddr" class="input" dir="ltr" placeholder="http://192.168.1.5:8787/" autocomplete="off" spellcheck="false">
     <p class="tiny muted" style="margin:8px 0 0">
-      العنوان مكتوب في الشاشة السودة على الكمبيوتر، وفي ملف address.txt جنب البرنامج.
+      العنوان مكتوب في الشاشة السودة على الكمبيوتر. مثال: 192.168.1.5:8787
     </p>
-    <button id="pcOpenBtn" class="btn btn-primary btn-block" style="margin-top:14px">افتح العنوان ده</button>
+    <button id="pcOpenBtn" class="btn btn-primary btn-block" style="margin-top:14px">احفظ العنوان</button>
+    <div class="tiny muted center" id="pcSheetLine" style="margin-top:8px"></div>
     <button id="pcCopyBtn" class="btn btn-ghost btn-block" style="margin-top:8px">انسخ على الموبايل برضه</button>
   </div>
 </div>
