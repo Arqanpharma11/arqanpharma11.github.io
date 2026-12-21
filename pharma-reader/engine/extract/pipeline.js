@@ -81,10 +81,11 @@ export function extractInvoice(doc, opts = {}) {
   let columns = completeColumns(headerCols, clusters, pageWidth, { catalogCodes });
   const startIndex = header.lineIndex + (header.kind === 'pair' ? 2 : 1);
   columns = refineColumnBoundaries(columns, lines.slice(startIndex));
-  columns = reconcileNameColumn(columns, bodyWords);
-  // boundaries are re-cut after a role swap: the promoted column was sized for
-  // a numeric cluster and would otherwise swallow the neighbouring quantity
+  // boundaries are re-cut once more, then the name column is settled last:
+  // it is fitted to the run of product-name words, and a re-cut afterwards
+  // would throw that fit away
   columns = refineColumnBoundaries(columns, lines.slice(startIndex));
+  columns = reconcileNameColumn(columns, bodyWords);
   diagnostics.orphanColumns = columns
     .filter((c) => c.source === 'inferred')
     .map((c) => ({ role: c.role, center: Math.round(c.center), why: c.why }));

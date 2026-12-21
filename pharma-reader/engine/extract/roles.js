@@ -150,50 +150,123 @@ export function completeColumns(headerCols, orphanClusters, pageWidth, { catalog
 }
 
 /**
- * Content check on the name column.
+ * Find the product-name column by what is in it, and fit it to the text.
  *
- * Header labels get split by OCR ("رقم الصنف" -> "رقم" + "الصف"), and a
- * fragment can fuzzy-match the wrong role. Product names have an unmistakable
- * signature though: they are Arabic text. If the column labelled as the name is
- * mostly codes and another column is mostly Arabic, the roles are swapped.
+ * Two things go wrong on a clean page. The header pass can miss the name label
+ * ("المنتج" reads as "en") and invent a column that is not a field at all
+ * ("et" reads as "Net"), so nothing holds the product names. And the column it
+ * does produce is sized from a numeric cluster inside the names, so its edges
+ * cut words off the product names themselves.
+ *
+ * Product names have a signature no other column has: they are words made of
+ * letters. Codes and batches carry digits (TOB03, B17984), numbers are digits,
+ * and a unit is a single short word. So count letter-words per column, let the
+ * richest column be the name, and then fit it to the whole run of letter-words
+ * it belongs to, stopping at any column that already holds a real field.
  */
+function letterWords(words) {
+  let n = 0;
+  for (const w of words) {
+    const t = (w.text || '').trim();
+    if (!t) continue;
+    const ar = (t.match(/[\u0600-\u06FF]/g) || []).length;
+    const la = (t.match(/[A-Za-z]/g) || []).length;
+    const di = (t.match(/\d/g) || []).length;
+    if (ar >= 3) n++;
+    else if (la >= 4 && di === 0) n++;
+  }
+  return n;
+}
+
+const wordsIn = (col, bodyWords) => bodyWords.filter((w) => {
+  const cx = (w.bbox[0] + w.bbox[2]) / 2;
+  return cx >= col.x0 && cx < col.x1;
+});
+
+const numericShare = (ws) => {
+  if (!ws.length) return 1;
+  return ws.filter((w) => /^[\d.,%/-]+$/.test((w.text || '').trim())).length / ws.length;
+};
+
+/** Roles that own a column in their own right, so the name may not swallow them. */
+const FIELD_ROLES = new Set(['code', 'qty', 'price', 'discount', 'bonus', 'batch', 'expiry', 'unit', 'total', 'idx']);
+
 export function reconcileNameColumn(columns, bodyWords) {
-  const nameIdx = columns.findIndex((c) => c.role === 'name');
-  if (nameIdx < 0) return columns;
-
-  const stats = columns.map((c) => {
-    const ws = bodyWords.filter((w) => {
-      const cx = (w.bbox[0] + w.bbox[2]) / 2;
-      return cx >= c.x0 && cx < c.x1;
-    });
-    const arabic = ws.filter((w) => /[\u0600-\u06FF]/.test(w.text)).length;
-    return { words: ws.length, arabicRatio: ws.length ? arabic / ws.length : 0 };
-  });
-
-  const current = stats[nameIdx];
-  if (current.words >= 3 && current.arabicRatio >= 0.4) return columns;
-
-  let bestIdx = -1, bestRatio = 0.55;
-  stats.forEach((st, i) => {
-    if (i === nameIdx) return;
-    if (st.words < 4) return;
-    if (st.arabicRatio > bestRatio) { bestRatio = st.arabicRatio; bestIdx = i; }
-  });
-  if (bestIdx < 0) return columns;
-
+  if (!columns.length || !bodyWords.length) return columns;
   const out = columns.map((c) => ({ ...c }));
-  const looksLikeCode = /^[A-Za-z0-9\-\/\.]{2,14}$/;
-  const codeish = bodyWords
-    .filter((w) => {
-      const cx = (w.bbox[0] + w.bbox[2]) / 2;
-      return cx >= out[nameIdx].x0 && cx < out[nameIdx].x1;
-    })
-    .filter((w) => looksLikeCode.test(w.text.trim())).length;
-  const oldWords = stats[nameIdx].words || 1;
-  out[nameIdx].role = codeish / oldWords > 0.6 && !out.some((c) => c.role === 'code') ? 'code' : 'ignored';
-  out[nameIdx].why = 'demoted: cells are not Arabic text';
-  out[bestIdx].role = 'name';
-  out[bestIdx].why = 'promoted: cells are Arabic product names';
+  const stats = out.map((c) => {
+    const ws = wordsIn(c, bodyWords);
+    return { col: c, letters: letterWords(ws), numeric: numericShare(ws), ws };
+  });
+  const best = stats.reduce((a, b) => (b.letters > a.letters ? b : a));
 
-  return out;
+  let nameCol = out.find((c) => c.role === 'name');
+  const nameStat = nameCol ? stats.find((st) => st.col === nameCol) : null;
+
+  if (best.letters >= 3 && (!nameStat || nameStat.letters < best.letters * 0.6)) {
+    if (nameCol) {
+      const looksCode = nameStat.ws.length &&
+        nameStat.ws.filter((w) => /^[A-Za-z0-9\-/.]{2,14}$/.test((w.text || '').trim())).length / nameStat.ws.length > 0.6;
+      nameCol.role = looksCode && !out.some((c) => c.role === 'code') ? 'code' : 'ignored';
+      nameCol.why = 'demoted: cells are not letters';
+      nameCol = null;
+    }
+    if (best.numeric <= 0.5) {
+      best.col.role = 'name';
+      best.col.why = 'promoted: cells are letter-words';
+      nameCol = best.col;
+    }
+  }
+  if (!nameCol) return out;
+
+  // Fit the column to the run of letter-words it sits in: a name that wraps, or
+  // a wide word at the edge of the column, otherwise falls outside the cut.
+  const heights = bodyWords.map((w) => w.bbox[3] - w.bbox[1]).sort((a, b) => a - b);
+  const medH = heights.length ? heights[Math.floor(heights.length / 2)] : 20;
+  const letters = bodyWords
+    .filter((w) => letterWords([w]) > 0)
+    .map((w) => ({ w, cx: (w.bbox[0] + w.bbox[2]) / 2 }))
+    .sort((a, b) => a.cx - b.cx);
+
+  const mid = (nameCol.x0 + nameCol.x1) / 2;
+  let lo = nameCol.x0, hi = nameCol.x1;
+  const seed = letters.filter((x) => x.cx >= nameCol.x0 - medH && x.cx <= nameCol.x1 + medH);
+  if (seed.length) {
+    lo = Math.min(...seed.map((x) => x.w.bbox[0]));
+    hi = Math.max(...seed.map((x) => x.w.bbox[2]));
+  }
+  const maxGap = medH * 1.8;
+  for (let pass = 0; pass < 6; pass++) {
+    const before = letters.filter((x) => x.w.bbox[2] <= lo).pop();
+    const after = letters.find((x) => x.w.bbox[0] >= hi);
+    let grew = false;
+    if (before && lo - before.w.bbox[2] <= maxGap) { lo = before.w.bbox[0]; grew = true; }
+    if (after && after.w.bbox[0] - hi <= maxGap) { hi = after.w.bbox[2]; grew = true; }
+    if (!grew) break;
+  }
+  // a column that already owns a field is a wall, not part of the name
+  for (const c of out) {
+    if (c === nameCol || !FIELD_ROLES.has(c.role)) continue;
+    if (c.center <= mid) lo = Math.max(lo, c.center);
+    else hi = Math.min(hi, c.center);
+  }
+  if (hi > lo) { nameCol.x0 = lo; nameCol.x1 = hi; }
+
+  // a column whose centre sits inside the name text is a phantom built from
+  // numbers pulled out of the names ("500" in "نوفاكسيم 500 مجم")
+  const kept = out.filter((c) => c === nameCol || !(c.center > nameCol.x0 && c.center < nameCol.x1));
+  // and a neighbour may not overlap the name: two columns sharing an edge would
+  // each claim the same words, and the reader would lose one of the fields
+  const idx = kept.indexOf(nameCol);
+  if (idx > 0 && kept[idx - 1].x1 > nameCol.x0) {
+    const cut = (kept[idx - 1].x1 + nameCol.x0) / 2;
+    kept[idx - 1].x1 = cut;
+    nameCol.x0 = cut;
+  }
+  if (idx >= 0 && idx + 1 < kept.length && kept[idx + 1].x0 < nameCol.x1) {
+    const cut = (kept[idx + 1].x0 + nameCol.x1) / 2;
+    nameCol.x1 = cut;
+    kept[idx + 1].x0 = cut;
+  }
+  return kept;
 }
