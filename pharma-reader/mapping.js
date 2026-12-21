@@ -258,33 +258,68 @@ export function guessColumns(rows) {
 }
 
 /**
- * Load thousands of items without freezing the page: the work is split into
- * chunks and the browser gets a frame between them.
+ * Look at a file before committing it.
+ *
+ * A pharmacy's export is rarely clean: blank lines, a footer total, rows with a
+ * name and no code, the same item twice. Importing that blind pollutes the
+ * mapping with items that can never resolve, so the file is parsed, judged and
+ * shown first — the pharmacist sees the first ten rows and what would be
+ * skipped, and only then decides.
  */
-export async function importRows(rows, { nameIdx, codeIdx, hasHeader = true, onProgress = () => {} } = {}) {
+export function analyzeRows(rows, { nameIdx, codeIdx, hasHeader = true } = {}) {
   const body = hasHeader ? rows.slice(1) : rows;
-  const chunk = 400;
-  let imported = 0;
-  let skipped = 0;
-  const db = await openDb();
-  for (let start = 0; start < body.length; start += chunk) {
-    const slice = body.slice(start, start + chunk);
-    const tx = db.transaction(DB_STORE, 'readwrite');
-    const store = tx.objectStore(DB_STORE);
-    for (const r of slice) {
+  const items = [];
+  const skipped = [];
+  const seenCodes = new Set();
+  const status = new Map(); // line -> reason it will be skipped
+
+  body.forEach((r, i) => {
+    const name = String(r[nameIdx] || '').trim();
+    const code = String(r[codeIdx] || '').trim();
+    const line = i + (hasHeader ? 2 : 1);
+    if (!name && !code) { skipped.push({ line, name, code, reason: 'سطر فاضي' }); status.set(line, 'سطر فاضي'); return; }
+    if (!code) { skipped.push({ line, name, code, reason: 'من غير كود' }); status.set(line, 'من غير كود'); return; }
+    if (seenCodes.has(code)) { skipped.push({ line, name, code, reason: 'كود مكرر' }); status.set(line, 'كود مكرر'); return; }
+    seenCodes.add(code);
+    items.push({ name, code, norm: normalizeName(name), line, noName: !name });
+  });
+
+  const reasons = {};
+  for (const s of skipped) reasons[s.reason] = (reasons[s.reason] || 0) + 1;
+
+  return {
+    items,
+    skipped,
+    reasons,
+    total: body.length,
+    // the preview has to agree with what will actually happen
+    preview: body.slice(0, 10).map((r, i) => {
+      const line = i + (hasHeader ? 2 : 1);
       const name = String(r[nameIdx] || '').trim();
       const code = String(r[codeIdx] || '').trim();
-      const n = normalizeName(name);
-      if (!n && !code) { skipped++; continue; }
-      const key = code ? `c:${code}` : `n:${n}`;
+      const reason = status.get(line) || '';
+      return { line, name, code, bad: !!reason, reason };
+    }),
+  };
+}
+
+/** Commit what was previewed, in chunks, so the page keeps breathing. */
+export async function commitItems(items, { onProgress = () => {} } = {}) {
+  const chunk = 400;
+  let imported = 0;
+  const db = await openDb();
+  for (let start = 0; start < items.length; start += chunk) {
+    const slice = items.slice(start, start + chunk);
+    const tx = db.transaction(DB_STORE, 'readwrite');
+    const store = tx.objectStore(DB_STORE);
+    for (const it of slice) {
       store.put({
-        key,
-        code,
-        norm: n,
-        name,
-        // the pharmacy's own file is the authority for both sides of the mapping
-        systemCode: code,
-        systemName: name,
+        key: `c:${it.code}`,
+        code: it.code,
+        norm: it.norm,
+        name: it.name,
+        systemCode: it.code,
+        systemName: it.name,
         source: 'import',
         updatedAt: Date.now(),
         hits: 0,
@@ -292,10 +327,17 @@ export async function importRows(rows, { nameIdx, codeIdx, hasHeader = true, onP
       imported++;
     }
     await done(tx);
-    onProgress({ imported, total: body.length });
-    await new Promise((resolve) => setTimeout(resolve, 0)); // let the page breathe
+    onProgress({ imported, total: items.length });
+    await new Promise((resolve) => setTimeout(resolve, 0));
   }
-  return { imported, skipped, total: body.length };
+  return { imported };
+}
+
+/** Kept for callers that want the whole thing in one call. */
+export async function importRows(rows, opts = {}) {
+  const analysis = analyzeRows(rows, opts);
+  const res = await commitItems(analysis.items, opts);
+  return { imported: res.imported, skipped: analysis.skipped.length, total: analysis.total };
 }
 
 /* ------------------------------------------------------------- backup / move */
