@@ -628,3 +628,28 @@ main { padding: 16px 16px 24px; max-width: 620px; margin: 0 auto; }
 .status-chip.failed { background: var(--red-bg); color: var(--red); border-color: transparent; }
 .invoice-item.active { outline: 2px solid var(--primary); outline-offset: -1px; }
 .send-wait { font-size: 11px; color: var(--amber); font-weight: 700; }
+
+/* ================= items import preview ================= */
+.items-preview {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+}
+.preview-meta { display: grid; gap: 4px; font-size: 12px; margin-bottom: 8px; }
+.preview-table-wrap { max-height: 260px; overflow: auto; border-radius: 10px; background: var(--card); }
+.preview-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.preview-table th, .preview-table td {
+  padding: 6px 8px;
+  text-align: start;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 140px;
+}
+.preview-table th { color: var(--muted); font-weight: 700; }
+.preview-table tr.bad td { background: var(--red-bg); }
+.preview-bad { color: var(--red); font-weight: 700; }
+.invoice-size.failed-reason { color: var(--red); font-weight: 700; }
