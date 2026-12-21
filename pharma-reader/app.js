@@ -88,6 +88,10 @@ async function boot() {
       status: inv.status === 'reading' || inv.status === 'cloud-wait' ? 'queued' : inv.status,
     }));
     state.activeId = state.invoices[state.invoices.length - 1].id;
+    // a combined invoice stays the one every later merge appends to, also
+    // after a reload: find it by its own flag, not by a remembered id
+    const combined = state.invoices.find((i) => i.combined);
+    if (combined) state.combinedId = combined.id;
     bindActive();
 
     // put the files back and carry on where the queue stopped
@@ -147,6 +151,7 @@ async function boot() {
   }
   initWatch().catch((err) => console.warn('watch init', err));
   initSave().catch((err) => console.warn('save init', err));
+  initPc().catch((err) => console.warn('pc init', err));
 }
 
 /** The installed app has to open with no network, so the shell is cached. */
@@ -267,6 +272,15 @@ function wireUi() {
     renderInvoices();
     renderBatch();
     renderSettings();
+  });
+  $('#mergeBtn').addEventListener('click', mergeAllReadInvoices);
+  $('#pcPushBtn').addEventListener('click', pcPush);
+  $('#pcSheetClose').addEventListener('click', () => $('#pcSheet').classList.add('hidden'));
+  $('#pcSheet').addEventListener('click', (e) => { if (e.target.id === 'pcSheet') $('#pcSheet').classList.add('hidden'); });
+  $('#pcOpenBtn').addEventListener('click', openPcAddr);
+  $('#pcCopyBtn').addEventListener('click', async () => {
+    $('#pcSheet').classList.add('hidden');
+    await copyForSystem();
   });
   $('#itemsImportBtn').addEventListener('click', () => $('#itemsFile').click());
   $('#itemsFile').addEventListener('change', (e) => {
@@ -1038,7 +1052,7 @@ function openInvoice(id, { goTo = 3 } = {}) {
 
 /** The single invoice every file appends to, when the setting is on. */
 function ensureCombinedInvoice() {
-  let inv = state.invoices.find((i) => i.id === state.combinedId);
+  let inv = state.invoices.find((i) => i.id === state.combinedId || i.combined);
   if (inv) return inv;
   inv = makeInvoice(new File([], 'فاتورة مجمعة'), 'combined');
   inv.kind = 'image';
@@ -1051,6 +1065,114 @@ function ensureCombinedInvoice() {
   bindActive();
   Invoices.saveInvoice(inv);
   return inv;
+}
+
+/**
+ * Invoices the merge button may take: anything already read, whether or not it
+ * has gone to the pharmacy system. A file that is still queued, refused, or is
+ * the combined invoice itself stays out.
+ */
+function mergeableInvoices() {
+  return state.invoices.filter((i) => !i.combined && i.rows.length
+    && i.status !== 'queued' && i.status !== 'reading' && i.status !== 'failed');
+}
+
+function setMergeLine(text) {
+  const el = $('#mergeHint');
+  if (!el) return;
+  el.textContent = text || '';
+  el.classList.toggle('hidden', !text);
+}
+
+/** The manual path: it appears only when there is more than one invoice. */
+function renderMergeBtn() {
+  const btn = $('#mergeBtn');
+  if (!btn) return;
+  const ready = mergeableInvoices();
+  const show = state.invoices.length > 1;
+  btn.classList.toggle('hidden', !show);
+  if (!show) return;
+  btn.disabled = !ready.length;
+  btn.textContent = ready.length > 1
+    ? `اجمع الكل في فاتورة واحدة — ${ar(ready.length)} فواتير`
+    : 'اجمع الكل في فاتورة واحدة';
+}
+
+/**
+ * «اجمع الكل في فاتورة واحدة» — for files that were already read, not only
+ * while reading. Everything read and not yet sent becomes one invoice: rows
+ * keep the file each one came from, and the printed total is the sum of the
+ * files' own totals, only when every one of them had one. Refused, still-queued
+ * and already-sent invoices stay where they are. Pressing it again after more
+ * files merges only what is new into the same invoice, so no row is counted
+ * twice and no second combined invoice appears.
+ */
+async function mergeAllReadInvoices() {
+  const sources = mergeableInvoices();
+  if (!sources.length) {
+    setMergeLine('مفيش فواتير مقروءة تتجمع');
+    renderInvoices();
+    return;
+  }
+  const target = ensureCombinedInvoice();
+  target.mergedFrom = Array.isArray(target.mergedFrom) ? target.mergedFrom : [];
+  let mergedNow = 0;
+  for (const inv of sources) {
+    if (target.mergedFrom.some((m) => m.id === inv.id)) continue;
+    for (const row of inv.rows) target.rows.push(row);
+    target.mergedFrom.push({
+      id: inv.id,
+      name: inv.name,
+      rows: inv.rows.length,
+      printedTotal: inv.invoiceTotal || '',
+      skipped: inv.skipped || 0,
+    });
+    mergedNow++;
+  }
+  if (!mergedNow) {
+    setMergeLine(`كل الفواتير متجمعة خلاص — ${ar(target.rows.length)} سطر`);
+    renderInvoices();
+    return;
+  }
+  const files = target.mergedFrom;
+  const num = (v) => Number(String(v || '').replace(/[^\d.-]/g, ''));
+  const everyPrinted = files.length > 0 && files.every((m) => m.printedTotal && isFinite(num(m.printedTotal)));
+  // no invented totals: one file without a printed total leaves the sum blank
+  target.invoiceTotal = everyPrinted ? files.reduce((s, m) => s + num(m.printedTotal), 0).toFixed(2) : '';
+  target.skipped = files.reduce((s, m) => s + (m.skipped || 0), 0);
+  target.name = `فاتورة مجمعة — ${ar(files.length)} ملف`;
+  // Some of these rows may already have been pasted into the pharmacy system as
+  // their own invoices. Sending the whole set again would post them twice, so a
+  // merge that touches anything already sent waits for a human instead.
+  const alreadyInSystem = target.sent || sources.some((i) => i.sent);
+  target.sent = false;
+  target.sentName = '';
+  state.combinedId = target.id;
+  state.activeId = target.id;
+  bindActive();
+  resolveAllRows();
+  computeReconciled(target);
+  target.status = jobStatusOf(target);
+  await Invoices.saveInvoice(target);
+  for (const inv of sources) {
+    state.invoices = state.invoices.filter((x) => x.id !== inv.id);
+    await Invoices.deleteInvoice(inv.id);
+    await Invoices.deleteBlob(inv.id);
+  }
+  renderInvoices();
+  renderReview();
+  renderExport();
+  const howMany = mergedNow === 1 ? 'فاتورة واحدة' : `${ar(mergedNow)} فواتير`;
+  if (alreadyInSystem) {
+    target.waiting = true;
+    target.needFolder = false;
+    await Invoices.saveInvoice(target);
+    renderInvoices();
+    setMergeLine(`اتجمعت ${howMany} — ${ar(target.rows.length)} سطر · جزء منها كان اتبعت للسيستم قبل كده، فمش هتتبعت لوحدها`);
+  } else {
+    await maybeAutoSend(target);
+    setMergeLine(`اتجمعت ${howMany} في فاتورة واحدة — ${ar(target.rows.length)} سطر${target.sent ? ' · اتبعتت مرة واحدة' : ''}`);
+  }
 }
 
 function jobStatusOf(inv) {
@@ -1138,6 +1260,7 @@ function renderInvoices() {
     list.innerHTML = '';
     $('#readBtn').disabled = true;
     $('#addHint').textContent = 'لا توجد فواتير بعد';
+    renderMergeBtn();
     renderWatchStrip();
     renderBatch();
     return;
@@ -1194,6 +1317,7 @@ function renderInvoices() {
 
   $('#readBtn').disabled = !state.invoices.some((i) => i.status === 'queued');
   $('#addHint').textContent = `${ar(state.invoices.length)} فاتورة — اضغط على أي فاتورة لمراجعتها`;
+  renderMergeBtn();
   renderWatchStrip();
   renderBatch();
 }
@@ -1780,7 +1904,10 @@ function rowPageChip(row) {
   const bits = [];
   if (src.page) bits.push(`ص ${src.page}${src.pages ? `/${src.pages}` : ''}`);
   // in a combined invoice every row has to say which file it came from
-  if (state.settings.combine && src.name) bits.push(src.name.replace(/\.[a-z0-9]+$/i, '').slice(0, 18));
+  const active = state.invoices.find((i) => i.id === state.activeId);
+  if ((state.settings.combine || (active && active.combined)) && src.name) {
+    bits.push(src.name.replace(/\.[a-z0-9]+$/i, '').slice(0, 18));
+  }
   if (!bits.length) return '';
   return `<span class="page-chip" title="${escapeAttr(src.name || '')}">${escapeHtml(bits.join(' · '))}</span>`;
 }
@@ -2252,7 +2379,247 @@ async function copyForSystem() {
       ta.remove();
     } catch { ok = false; }
   }
+  if (ok && !onPcPage()) {
+    // the clipboard is this device's; the PC never sees it
+    showToast(onLanPage()
+      ? 'اتنسخ على الموبايل بس — للكمبيوتر دوس «ابعت للكمبيوتر»'
+      : 'اتنسخ على الموبايل — الكمبيوتر مش هيشوفه كده');
+    if (!onLanPage()) showPcSheet();
+    return;
+  }
   showToast(ok ? `اتنسخ للسيستم — ${state.rows.length} سطر` : 'مقدرتش أنسخ — جرّب تاني');
+}
+
+/* ---------------------------------------------------- the pharmacy PC */
+/**
+ * The same app.js runs on github.io, on the phone over the LAN, and on the PC
+ * itself. Only the last one is the screen where the invoice should appear, and
+ * only a page served over http can reach the PC's own routes.
+ */
+function onPcPage() {
+  try {
+    if (location.protocol !== 'http:') return false;
+    return ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+  } catch { return false; }
+}
+
+function onLanPage() {
+  try {
+    if (location.protocol !== 'http:') return false;
+    const h = location.hostname;
+    return ['localhost', '127.0.0.1', '[::1]'].includes(h)
+      || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h);
+  } catch { return false; }
+}
+
+/** What the PC's own server says about itself. Null when there is no PC. */
+async function pcInfo() {
+  if (!onLanPage()) return null;
+  try {
+    const res = await fetch('/api/address', { cache: 'no-store' });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch { return null; }
+}
+
+function pcSetLine(text, kind = '') {
+  const el = $('#pcLine');
+  if (!el) return;
+  el.textContent = text || '';
+  el.classList.toggle('err', kind === 'err');
+}
+
+/** The PC's own address, in large text, on the PC's own screen. */
+function showPcBanner(info) {
+  const box = $('#pcBanner');
+  if (!box) return;
+  const addr = (info && info.addresses && info.addresses[0]) || '';
+  $('#pcBannerAddr').textContent = addr || 'مفيش عنوان شبكة على الكمبيوتر';
+  $('#pcBannerSub').textContent = addr
+    ? 'افتح العنوان ده على الموبايل من نفس الشبكة. بعدها «ابعت للكمبيوتر» هيوصل هنا على طول.'
+    : 'وصّل الكمبيوتر بالشبكة، أو شغّل USB tethering من الموبايل، وبعدها شغّل run.cmd تاني.';
+  box.classList.remove('hidden');
+}
+
+const pcPanel = { invoices: [], sel: 0, timer: null };
+
+function pcWhen(iso) {
+  try {
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleString('ar-EG', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' });
+  } catch { return ''; }
+}
+
+function pcTable(inv) {
+  const rows = (inv.rows || []).map((r) => {
+    const chip = r.file ? `<span class="pc-chip">${escapeHtml(r.file)}</span>` : '';
+    return `<tr>
+      <td>${escapeHtml(r.name || '')}${chip}</td>
+      <td class="num">${escapeHtml(r.qty || '')}</td>
+      <td class="num">${escapeHtml(r.price || '')}</td>
+      <td class="num">${escapeHtml(r.total || '')}</td>
+    </tr>`;
+  }).join('');
+  return `<div class="pc-table-wrap"><table class="pc-table">
+      <thead><tr><th>اسم الصنف</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>`;
+}
+
+function renderPcPanel() {
+  const panel = $('#pcPanel');
+  if (!panel) return;
+  const list = pcPanel.invoices;
+  const inv = list[pcPanel.sel] || null;
+  $('#pcCount').textContent = list.length ? `${ar(list.length)} فاتورة` : '';
+  if (!inv) {
+    $('#pcNewest').innerHTML = '<p class="tiny muted center">لسه مفيش فاتورة وصلت من الموبايل.</p>';
+    $('#pcOlder').innerHTML = '';
+    $('#pcPushBtn').disabled = true;
+    return;
+  }
+  const when = pcWhen(inv.time);
+  $('#pcNewest').innerHTML = `
+    <div class="pc-file">
+      <span class="pc-file-name">${escapeHtml(inv.file || '')}</span>
+      <span class="pc-file-time">${escapeHtml(when)}</span>
+    </div>
+    ${pcTable(inv)}
+    <div class="pc-total"><span>إجمالي الفاتورة</span><strong>${inv.total ? escapeHtml(inv.total) : '—'}</strong></div>`;
+  const older = list.slice(1);
+  $('#pcOlder').innerHTML = older.length
+    ? older.map((o, i) => `<button data-i="${i + 1}" class="${pcPanel.sel === i + 1 ? 'on' : ''}">${escapeHtml(o.file || '')} · ${escapeHtml(o.total || '—')}</button>`).join('')
+    : '';
+  $('#pcOlder').querySelectorAll('[data-i]').forEach((b) => {
+    b.addEventListener('click', () => { pcPanel.sel = Number(b.dataset.i); renderPcPanel(); });
+  });
+  const btn = $('#pcPushBtn');
+  btn.disabled = !!inv.pushed;
+  btn.textContent = inv.pushed ? 'اتبعتت للنظام ✓' : 'ابعت للنظام';
+}
+
+async function pcRefresh() {
+  try {
+    const res = await fetch('/api/received', { cache: 'no-store' });
+    if (!res.ok) { $('#pcPanel').classList.add('hidden'); return; }
+    const data = await res.json();
+    // PowerShell's ConvertTo-Json hands back a bare object for one element
+    const asList = (v) => (Array.isArray(v) ? v : (v ? [v] : []));
+    const list = asList(data.invoices).map((o) => ({
+      ...o,
+      rows: asList(o && o.rows),
+    }));
+    const firstTime = list[0] ? `${list[0].file}|${list[0].pushed}` : '';
+    const hadFirst = pcPanel.invoices[0] ? `${pcPanel.invoices[0].file}|${pcPanel.invoices[0].pushed}` : '';
+    pcPanel.invoices = list;
+    if (firstTime !== hadFirst) pcPanel.sel = 0;
+    if (pcPanel.sel >= list.length) pcPanel.sel = 0;
+    $('#pcPanel').classList.remove('hidden');
+    renderPcPanel();
+  } catch {
+    $('#pcPanel').classList.add('hidden');
+  }
+}
+
+/** Shown only on the PC's own screen; on the phone it stays out of the way. */
+function startPcPanel() {
+  if (!onPcPage() || !$('#pcPanel')) return;
+  pcRefresh();
+  if (pcPanel.timer) clearInterval(pcPanel.timer);
+  pcPanel.timer = setInterval(pcRefresh, 3000);
+  // a hidden tab has its timers throttled, so look again the moment it is seen
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pcRefresh(); });
+  window.addEventListener('focus', () => pcRefresh());
+}
+
+async function pcPush() {
+  const inv = pcPanel.invoices[pcPanel.sel];
+  if (!inv || inv.pushed) return;
+  try {
+    const res = await fetch('/api/push', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ file: inv.file }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) {
+      inv.pushed = true;
+      renderPcPanel();
+      pcSetLine('اتبعتت للنظام — الواتشر هيلزقها في سيستم الصيدلية', 'ok');
+    } else {
+      pcSetLine(data.error || 'مقدرتش أبعت — الواتشر شغال؟', 'err');
+    }
+  } catch {
+    pcSetLine('مش لاقي السيرفر', 'err');
+  }
+}
+
+async function initPc() {
+  if (!onLanPage()) return;
+  const info = await pcInfo();
+  if (!info) return;
+  state.pc = state.pc || {};
+  state.pc.on = true;
+  state.pc.api = Number(info.api) || 0;
+  if (!onPcPage()) return;
+  showPcBanner(info);
+  startPcPanel();
+}
+
+/* The copy button is honest about where the text went. */
+function showPcSheet() {
+  const sheet = $('#pcSheet');
+  if (!sheet) return;
+  const saved = (() => { try { return localStorage.getItem('pr.pcaddr') || ''; } catch { return ''; } })();
+  $('#pcAddr').value = saved;
+  sheet.classList.remove('hidden');
+}
+
+function openPcAddr() {
+  const raw = ($('#pcAddr').value || '').trim();
+  if (!raw) return;
+  let addr = raw;
+  if (!/^https?:\/\//i.test(addr)) addr = `http://${addr}`;
+  if (!/:\d+/.test(addr)) addr = addr.replace(/\/$/, '') + ':8787/';
+  try { localStorage.setItem('pr.pcaddr', addr); } catch {}
+  location.href = addr;
+}
+
+/** Rows only, comma-delimited: the watcher pastes every line it reads. */
+function pcCsv(inv) {
+  const rows = inv ? inv.rows : state.rows;
+  return rows.map((row) => state.columns.map((k) => {
+    if (k === 'total') return csvCell(lineTotal(row).toFixed(2));
+    if (k === 'nameEn') return csvCell(row.fields.nameEn ? row.fields.nameEn.value : '');
+    if (k === 'sysCode') return csvCell(row.sys ? row.sys.code : (row.fields.code ? row.fields.code.value : ''));
+    return csvCell(row.fields[k] ? row.fields[k].value : '');
+  }).join(',')).join('\r\n');
+}
+
+function pcRows(inv) {
+  const rows = inv ? inv.rows : state.rows;
+  return rows.map((row) => ({
+    name: row.fields.name ? row.fields.name.value : '',
+    code: row.sys ? row.sys.code : (row.fields.code ? row.fields.code.value : ''),
+    qty: row.fields.qty ? row.fields.qty.value : '',
+    price: row.fields.price ? row.fields.price.value : '',
+    total: lineTotal(row).toFixed(2),
+    file: row.source && row.source.name ? String(row.source.name).replace(/\.[a-z0-9]+$/i, '').slice(0, 24) : '',
+  }));
+}
+
+/** No invented total: one incomplete line and the PC shows a dash. */
+function pcTotal(inv) {
+  const rows = inv ? inv.rows : state.rows;
+  if (!rows.length) return '';
+  let sum = 0;
+  for (const row of rows) {
+    const e = evaluateRow(row);
+    if (!e.valid) return '';
+    sum += e.amount;
+  }
+  return sum.toFixed(2);
 }
 
 /**
@@ -2262,12 +2629,34 @@ async function copyForSystem() {
  */
 async function sendToPc() {
   if (!state.rows.length) { showToast('لا توجد سطور'); return; }
-  const body = buildClipboardTsv();
+  const inv = activeInvoice();
+  const csv = pcCsv(inv);
   try {
+    const info = await pcInfo();
+    if (info && Number(info.api) >= 2) {
+      const res = await fetch('/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          file: Save.invoiceFileName(new Date(inv && inv.createdAt ? inv.createdAt : Date.now()), state.supplier || ''),
+          sentAt: new Date().toISOString(),
+          total: pcTotal(inv),
+          rows: pcRows(inv),
+          csv,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok) {
+        showToast('وصلت للكمبيوتر — هتلاقيها على شاشته');
+      } else {
+        showToast('الكمبيوتر مش مستجيب');
+      }
+      return;
+    }
     const res = await fetch('/upload', {
       method: 'POST',
       headers: { 'Content-Type': 'text/csv;charset=utf-8' },
-      body,
+      body: csv,
     });
     showToast(res.ok ? `اتبعتت للكمبيوتر — ${state.rows.length} سطر` : 'الكمبيوتر مش مستجيب');
   } catch {
