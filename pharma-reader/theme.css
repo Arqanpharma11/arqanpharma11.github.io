@@ -597,3 +597,34 @@ main { padding: 16px 16px 24px; max-width: 620px; margin: 0 auto; }
 }
 .sys-field .input.ok { border-color: var(--primary); background: var(--primary-soft); }
 .link-btn.on { color: var(--primary-dark); text-decoration: underline; }
+
+/* ================= batch ================= */
+.batch-bar {
+  margin: 10px 2px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--card);
+  border: 1px solid var(--line);
+}
+.batch-line { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 13px; }
+.batch-line strong { font-size: 17px; color: var(--primary-dark); }
+.batch-line span { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.batch-sub { margin-top: 6px; font-size: 12px; color: var(--muted); min-height: 14px; }
+
+.status-chip {
+  font-size: 11px;
+  font-weight: 800;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--muted);
+  border: 1px solid var(--line);
+  white-space: nowrap;
+}
+.status-chip.reading { background: var(--primary-soft); color: var(--primary-dark); border-color: transparent; }
+.status-chip.done { background: var(--primary-soft); color: var(--primary-dark); border-color: transparent; }
+.status-chip.review { background: var(--amber-bg); color: var(--amber); border-color: transparent; }
+.status-chip.incomplete { background: var(--red-bg); color: var(--red); border-color: transparent; }
+.status-chip.failed { background: var(--red-bg); color: var(--red); border-color: transparent; }
+.invoice-item.active { outline: 2px solid var(--primary); outline-offset: -1px; }
+.send-wait { font-size: 11px; color: var(--amber); font-weight: 700; }

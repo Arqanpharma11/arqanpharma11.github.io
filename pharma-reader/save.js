@@ -100,8 +100,7 @@ export function invoiceFileName(date = new Date(), supplier = '') {
 
 export function createWriter({ onStatus = () => {} } = {}) {
   let dir = null;
-  let fileHandle = null;
-  let fileName = '';
+  const sessions = new Map(); // key -> {fileHandle, fileName}
   let writes = 0;
 
   const say = (line, kind) => { try { onStatus(line, kind); } catch {} };
@@ -123,16 +122,24 @@ export function createWriter({ onStatus = () => {} } = {}) {
   }
 
   /** A new invoice starts a new file, even in the same folder. */
-  function reset() {
-    fileHandle = null;
-    fileName = '';
+  function reset(key = '') {
+    sessions.delete(key);
   }
 
-  async function uniqueName(base) {
+  function resetAll() {
+    sessions.clear();
+  }
+
+  async function dirFor(subfolder) {
+    if (!subfolder) return dir;
+    return dir.getDirectoryHandle(subfolder, { create: true });
+  }
+
+  async function uniqueName(folder, base) {
     for (let i = 0; i < 500; i++) {
       const candidate = i === 0 ? `${base}.csv` : `${base}-${i}.csv`;
       try {
-        await dir.getFileHandle(candidate); // exists -> try the next one
+        await folder.getFileHandle(candidate); // exists -> try the next one
       } catch {
         return candidate;
       }
@@ -140,27 +147,35 @@ export function createWriter({ onStatus = () => {} } = {}) {
     return `${base}-${Date.now()}.csv`;
   }
 
-  async function write(csv, base) {
+  /**
+   * Write one invoice. `key` keeps a batch's invoices in separate files while
+   * pages of the same invoice keep landing in the same one.
+   */
+  async function write(csv, base, { subfolder = '', key = '' } = {}) {
     if (!dir) return { ok: false, reason: 'no_folder' };
-    if (!fileHandle) {
-      fileName = await uniqueName(base);
-      fileHandle = await dir.getFileHandle(fileName, { create: true });
+    const folder = await dirFor(subfolder);
+    let session = sessions.get(key);
+    if (!session) {
+      const fileName = await uniqueName(folder, base);
+      const fileHandle = await folder.getFileHandle(fileName, { create: true });
+      session = { fileHandle, fileName };
+      sessions.set(key, session);
     }
-    const writable = await fileHandle.createWritable();
+    const writable = await session.fileHandle.createWritable();
     await writable.write(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
     await writable.close();
     writes++;
-    return { ok: true, name: fileName, writes };
+    return { ok: true, name: session.fileName, writes, folder: subfolder || '' };
   }
 
   return {
     pick,
     attach,
     reset,
+    resetAll,
     write,
     get ready() { return !!dir; },
     get handle() { return dir; },
     get name() { return dir ? dir.name : ''; },
-    get file() { return fileName; },
   };
 }

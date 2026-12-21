@@ -28,6 +28,7 @@ const PRECACHE = [
   'scanner.js',
   'save.js',
   'mapping.js',
+  'invoices.js',
   'theme.css',
   'manifest.webmanifest',
   'engine/index.js',

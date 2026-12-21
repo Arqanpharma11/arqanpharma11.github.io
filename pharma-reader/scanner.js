@@ -93,10 +93,30 @@ function orderQuad(pts) {
   return out;
 }
 
+/**
+ * Is this quadrilateral the page, or a patch inside it?
+ *
+ * A crop that is too small is the worst failure the scanner can have: the
+ * pharmacist gets an empty invoice with no idea why. So a candidate has to
+ * cover most of the frame, sit close to the frame's shape, and leave little of
+ * the page outside its edges. Otherwise the caller falls back to the full frame
+ * with an inset, which the corners can always be dragged from.
+ */
 function quadLooksReal(quad, w, h) {
   if (!quad || quad.length !== 4) return false;
   const area = Math.abs(polyArea(quad));
-  if (area < w * h * 0.18 || area > w * h * 1.02) return false;
+  if (area < w * h * 0.55 || area > w * h * 1.02) return false;
+
+  const xs = quad.map((p) => p[0]);
+  const ys = quad.map((p) => p[1]);
+  const boxW = Math.max(...xs) - Math.min(...xs);
+  const boxH = Math.max(...ys) - Math.min(...ys);
+  if (boxW < w * 0.72 || boxH < h * 0.72) return false;
+
+  const quadAspect = boxW / Math.max(1, boxH);
+  const frameAspect = w / Math.max(1, h);
+  if (Math.abs(Math.log(quadAspect / frameAspect)) > 0.45) return false;
+
   for (let i = 0; i < 4; i++) {
     const a = quad[i];
     const b = quad[(i + 1) % 4];
@@ -122,6 +142,11 @@ function polyArea(q) {
  * than an honest rectangle.
  */
 export function detectQuad(source, width, height) {
+  return detectQuadInfo(source, width, height).quad;
+}
+
+/** Same search, but it also says whether the answer is the page or a fallback. */
+export function detectQuadInfo(source, width, height) {
   const W = 320;
   const scale = Math.min(1, W / width);
   const w = Math.max(32, Math.round(width * scale));
@@ -151,12 +176,17 @@ export function detectQuad(source, width, height) {
     quad = orderQuad(blob.pts).map(([x, y]) => [x / scale, y / scale]);
     if (!quadLooksReal(quad, width, height)) quad = null;
   }
-  if (!quad) {
-    const ix = width * 0.06;
-    const iy = height * 0.06;
-    quad = [[ix, iy], [width - ix, iy], [width - ix, height - iy], [ix, height - iy]];
+  if (quad) {
+    const area = Math.abs(polyArea(quad)) / (width * height);
+    return { quad, fallback: false, area };
   }
-  return quad;
+  const ix = width * 0.06;
+  const iy = height * 0.06;
+  return {
+    quad: [[ix, iy], [width - ix, iy], [width - ix, height - iy], [ix, height - iy]],
+    fallback: true,
+    area: (width - 2 * ix) * (height - 2 * iy) / (width * height),
+  };
 }
 
 /* ------------------------------------------------------------------- warp */
@@ -283,6 +313,7 @@ export function createScanner({ onPage, onError = () => {}, onClose = () => {} }
   let view = { scale: 1, dx: 0, dy: 0 };
   let mode = 'auto';
   let pages = 0;
+  let usedFallback = false;
 
   const el = (tag, cls, html) => {
     const n = document.createElement(tag);
@@ -387,13 +418,21 @@ export function createScanner({ onPage, onError = () => {}, onClose = () => {} }
     c.height = video.videoHeight;
     c.getContext('2d').drawImage(video, 0, 0);
     frame = c;
-    quad = detectQuad(frame, c.width, c.height);
+    const det = detectQuadInfo(frame, c.width, c.height);
+    quad = det.quad;
+    usedFallback = det.fallback;
     overlay.querySelector('#scanBar').classList.add('hidden');
-    overlay.querySelector('#scanHint').classList.add('hidden');
     overlay.querySelector('#scanEditBar').classList.remove('hidden');
     overlay.querySelector('#scanVideo').classList.add('hidden');
     overlay.querySelector('#scanCanvas').classList.remove('hidden');
-    showOriginal();
+    // show the page that was chosen, not the raw frame: a wrong crop has to be
+    // visible before it is read, not discovered afterwards as an empty invoice
+    showPreview();
+    const hint = overlay.querySelector('#scanHint');
+    hint.classList.remove('hidden');
+    hint.textContent = det.fallback
+      ? 'مقدرتش أحدد حدود الصفحة — دي الصورة كاملة، اسحب الأطراف لو محتاج'
+      : 'الصفحة اتقصت لوحدها — «تعديل الحدود» لو مش مظبوطة';
   }
 
   function layout() {
@@ -496,13 +535,21 @@ export function createScanner({ onPage, onError = () => {}, onClose = () => {} }
     if (!blob) return;
     pages++;
     const stamp = new Date();
-    const name = `scan-${stamp.getHours()}${String(stamp.getMinutes()).padStart(2, '0')}${String(stamp.getSeconds()).padStart(2, '0')}-${pages}.jpg`;
+    const tag = `${stamp.getHours()}${String(stamp.getMinutes()).padStart(2, '0')}${String(stamp.getSeconds()).padStart(2, '0')}`;
+    const name = `scan-${tag}-${pages}.jpg`;
     const file = new File([blob], name, { type: 'image/jpeg' });
-    onPage(file, { page: pages, mode: result.mode });
+    // keep the uncorrected frame too: if the crop turns out to be wrong, the
+    // reader still gets a chance at the original instead of returning nothing
+    let rawFile = null;
+    try {
+      const rawBlob = await new Promise((resolve) => frame.toBlob(resolve, 'image/jpeg', 0.9));
+      if (rawBlob) rawFile = new File([rawBlob], `scan-raw-${tag}-${pages}.jpg`, { type: 'image/jpeg' });
+    } catch {}
+    onPage(file, { page: pages, mode: result.mode, rawFile, fallback: usedFallback });
 
     overlay.querySelector('#scanEditBar').classList.add('hidden');
     overlay.querySelector('#scanDoneBar').classList.remove('hidden');
-    overlay.querySelector('#scanDoneText').textContent = `تمت الصفحة ${pages} — ${result.mode === 'bw' ? 'أبيض وأسود' : 'رمادي'}`;
+    overlay.querySelector('#scanDoneText').textContent = `تمت الصفحة ${pages} — ${result.mode === 'bw' ? 'أبيض وأسود' : 'رمادي'}${usedFallback ? ' — من غير قص تلقائي' : ''}`;
   }
 
   function close() {

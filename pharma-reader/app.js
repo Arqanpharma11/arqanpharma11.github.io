@@ -10,6 +10,7 @@ import { classifyRow, isReconciled, LIMITS } from './decide.js';
 import { createScanner, cameraAvailable } from './scanner.js';
 import * as Save from './save.js';
 import * as Mapping from './mapping.js';
+import * as Invoices from './invoices.js';
 
 /* ------------------------------------------------------------------ state */
 const FIELDS = [
@@ -39,6 +40,9 @@ const state = {
   images: [],
   rows: [],
   invoiceTotal: '',
+  invoices: [],
+  activeId: null,
+  queue: { running: false },
   columns: ['name', 'sysCode', 'code', 'qty', 'price', 'discount', 'bonus', 'batch', 'expiry'],
   format: 'csv',
   delimiter: ',',
@@ -71,12 +75,34 @@ async function boot() {
     state.catalog = createCatalog([]);
   }
 
-  const draft = Store.loadDraft();
-  if (draft && Array.isArray(draft.rows)) {
-    // A draft written by an older build can be missing fields this build
-    // expects; fill them in rather than letting the review screen throw.
-    state.rows = draft.rows.map(normalizeStoredRow).filter(Boolean);
-    state.invoiceTotal = draft.invoiceTotal || '';
+  // The batch survives a reload: each invoice was written down when it finished.
+  const saved = await Invoices.loadInvoices();
+  if (saved.length) {
+    state.invoices = saved.map((inv) => ({
+      ...inv,
+      file: null,
+      url: '',
+      rows: (inv.rows || []).map(normalizeStoredRow).filter(Boolean),
+      // a read that was cut off by the reload has no file behind it any more
+      status: inv.status === 'reading' || inv.status === 'queued' ? 'failed' : inv.status,
+      note: inv.status === 'reading' || inv.status === 'queued' ? 'القراءة اتقطعت قبل ما تخلص' : inv.note,
+    }));
+    state.activeId = state.invoices[state.invoices.length - 1].id;
+    bindActive();
+  } else {
+    const draft = Store.loadDraft();
+    if (draft && Array.isArray(draft.rows) && draft.rows.length) {
+      const rows = draft.rows.map(normalizeStoredRow).filter(Boolean);
+      state.invoices = [{
+        id: uid(), name: 'فاتورة محفوظة', kind: 'image', url: '', size: 0,
+        status: 'review', rows, invoiceTotal: draft.invoiceTotal || '',
+        reconciled: false, pages: 0, pagesRead: 0, skipped: 0, sent: false,
+        sentName: '', waiting: false, needFolder: false, note: '', source: 'draft',
+        createdAt: Date.now(),
+      }];
+      state.activeId = state.invoices[0].id;
+      bindActive();
+    }
   }
   const cols = Store.loadColumns();
   if (cols) state.columns = cols;
@@ -253,10 +279,10 @@ function wireUi() {
   $('#resetBtn').addEventListener('click', resetAll);
 
   $('#invoiceTotal').addEventListener('input', (e) => {
-    state.invoiceTotal = e.target.value;
+    setInvoiceTotal(e.target.value);
     updateTotals();
     persist();
-    scheduleWrite();
+    scheduleSend();
   });
 
   $$('.tab').forEach((t) => t.addEventListener('click', () => go(Number(t.dataset.goto))));
@@ -540,18 +566,24 @@ async function initWatch() {
   setWatchLine(ok ? 'بيراقب المجلد كل ثانيتين' : 'اضغط المراقبة لتجديد إذن المجلد', ok ? 'ok' : 'warn');
 }
 
-/** A file the folder watcher picked up: read it now, no clicks. */
+/** A file the folder watcher picked up: it joins the queue, no clicks. */
 async function onWatchedFile(file) {
-  const im = pushImage(file, { watched: true });
-  renderInvoices();
-  setWatchLine(`وصل ${file.name} — بقرأ…`, 'ok');
+  const index = state.invoices.length;
+  enqueueFiles([file], 'watch');
+  const inv = state.invoices[index];
+  setWatchLine(`وصل ${file.name} — في الطابور`, 'ok');
   showToast(`فاتورة جديدة: ${file.name}`);
-  await enqueueRead(im);
-  if (im.status === 'done') setWatchLine(`${file.name}: ${im.rows} سطر`, 'ok');
-  else setWatchLine(`${file.name}: ${im.note || 'مقدرتش أقراها'}`, 'err');
+  // wait for this one invoice, not the whole queue
+  let guard = 0;
+  while (inv && (inv.status === 'queued' || inv.status === 'reading') && guard++ < 900) {
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  if (!inv) return;
+  if (inv.status === 'failed') setWatchLine(`${file.name}: ${inv.note || 'مقدرتش أقراها'}`, 'err');
+  else setWatchLine(`${file.name}: ${inv.rows.length} سطر — ${STATUS_LABEL[inv.status]}${inv.sent ? ' — اتبعتت' : ''}`, 'ok');
+  renderInvoices();
   renderReview();
   renderExport();
-  persist();
 }
 
 /* ------------------------------------------------------- automatic output */
@@ -591,8 +623,9 @@ async function pickSaveFolder() {
     state.save.name = handle.name || '';
     state.save.on = true;
     renderSave();
-    setSaveLine('الفاتورة بتتحفظ لوحدها بعد القراءة', 'ok');
-    scheduleWrite(0);
+    setSaveLine('الفاتورات النظيفة بتتحفظ لوحدها في مجلد ready', 'ok');
+    const inv0 = activeInvoice();
+    if (inv0) maybeAutoSend(inv0).then(() => { renderInvoices(); renderBatch(); });
   } catch (err) {
     if (err && err.name === 'AbortError') return;
     console.warn('save pick failed', err);
@@ -613,7 +646,7 @@ async function toggleSave(on) {
   state.save.on = ok;
   Save.setOutboxEnabled(ok);
   setSaveLine(ok ? 'الفاتورة بتتحفظ لوحدها بعد القراءة' : 'محتاج إذن الكتابة في المجلد', ok ? 'ok' : 'warn');
-  if (ok) scheduleWrite(0);
+  if (ok) { const inv1 = activeInvoice(); if (inv1) maybeAutoSend(inv1).then(() => { renderInvoices(); renderBatch(); }); }
 }
 
 async function initSave() {
@@ -633,11 +666,12 @@ async function initSave() {
 
 /** The file that lands in the folder: the chosen columns, one row per item,
  *  and a totals row that never invents a number. */
-function buildInvoiceCsv() {
+function buildInvoiceCsv(inv = activeInvoice()) {
+  const rows = inv ? inv.rows : state.rows;
   const delim = state.delimiter === '\\t' ? '\t' : state.delimiter;
   const head = state.columns.map((k) => COLUMN_CHOICES.find((c) => c[0] === k)?.[1] || k);
   const lines = [head.map(csvCell).join(delim)];
-  for (const row of state.rows) {
+  for (const row of rows) {
     lines.push(state.columns.map((k) => {
       if (k === 'total') return csvCell(lineTotal(row).toFixed(2));
       if (k === 'nameEn') return csvCell(row.fields.nameEn ? row.fields.nameEn.value : '');
@@ -648,7 +682,7 @@ function buildInvoiceCsv() {
 
   let sum = 0;
   let incomplete = 0;
-  for (const row of state.rows) {
+  for (const row of rows) {
     const e = evaluateRow(row);
     if (e.valid) sum += e.amount;
     else incomplete++;
@@ -664,26 +698,6 @@ function buildInvoiceCsv() {
   return '\uFEFF' + lines.join('\r\n');
 }
 
-function scheduleWrite(delay = 700) {
-  clearTimeout(writeTimer);
-  writeTimer = setTimeout(() => { writeInvoiceNow(); }, delay);
-}
-
-async function writeInvoiceNow() {
-  if (!state.save.on || !outbox().ready) return;
-  if (!state.rows.length) return; // never write an empty invoice
-  const base = Save.invoiceFileName(new Date(), state.supplier || '');
-  try {
-    const res = await outbox().write(buildInvoiceCsv(), base);
-    if (res.ok) {
-      state.save.file = res.name;
-      setSaveLine(`اتحفظت: ${res.name}`, 'ok');
-    }
-  } catch (err) {
-    console.warn('auto write failed', err);
-    setSaveLine('تعذّر الحفظ في المجلد', 'err');
-  }
-}
 
 /* ------------------------------------------------------- item catalogue (CSV) */
 function setItemsLine(text, kind = '') {
@@ -762,13 +776,11 @@ function initCamera() {
     if (!scanner) {
       scanner = createScanner({
         onPage: async (file, meta) => {
-          const im = pushImage(file, { scanned: true });
-          im.scanPage = meta && meta.page;
-          renderInvoices();
-          await enqueueRead(im);
+          enqueueFiles([file], 'camera');
+          const inv = state.invoices[state.invoices.length - 1];
+          if (inv && meta && meta.rawFile) inv.rawFile = meta.rawFile;
           renderReview();
           renderExport();
-          persist();
         },
         onError: (msg) => {
           showToast(`${msg} — استخدم «أضف صورة فاتورة»`);
@@ -847,10 +859,21 @@ async function doInstall() {
 /* ------------------------------------------------------------------ step 1 */
 const isPdfFile = (file) => (file.type === 'application/pdf') || /\.pdf$/i.test(file.name || '');
 
-/** Every page, from every path (picker, camera, watched folder), enters here. */
-function pushImage(file, extra = {}) {
+const STATUS_LABEL = {
+  queued: 'في الانتظار',
+  reading: 'قيد القراءة',
+  done: 'مقروءة',
+  review: 'فيها مراجعة',
+  incomplete: 'ناقصة',
+  failed: 'تعذّرت',
+};
+
+const ar = (n) => String(n).replace(/[0-9]/g, (d) => '٠١٢٣٤٥٦٧٨٩'[Number(d)]);
+
+/** One file, one invoice. Pages of a PDF stay together inside it. */
+function makeInvoice(file, source) {
   const pdf = isPdfFile(file);
-  const im = {
+  return {
     id: uid(),
     file,
     kind: pdf ? 'pdf' : 'image',
@@ -858,58 +881,144 @@ function pushImage(file, extra = {}) {
     name: file.name || 'صورة',
     size: file.size,
     status: 'queued',
-    words: 0,
-    rows: 0,
+    rows: [],
+    invoiceTotal: '',
+    reconciled: false,
     pages: 0,
-    pass: '',
+    pagesRead: 0,
+    skipped: 0,
+    sent: false,
+    sentName: '',
+    waiting: false,
+    needFolder: false,
     note: '',
-    ...extra,
+    source,
+    createdAt: Date.now(),
   };
-  state.images.push(im);
-  return im;
+}
+
+function activeInvoice() {
+  return state.invoices.find((i) => i.id === state.activeId) || null;
+}
+
+function bindActive() {
+  const inv = activeInvoice();
+  state.rows = inv ? inv.rows : [];
+  state.invoiceTotal = inv ? (inv.invoiceTotal || '') : '';
+  state.reconciled = inv ? !!inv.reconciled : false;
+}
+
+function openInvoice(id, { goTo = 3 } = {}) {
+  state.activeId = id;
+  bindActive();
+  state.acceptedOpen = false;
+  state.map.filter = 'all';
+  renderInvoices();
+  renderReview();
+  renderExport();
+  if (goTo) go(goTo);
+}
+
+/** Files from anywhere — picker, camera, watched folder — join one queue. */
+function enqueueFiles(files, source = 'picker') {
+  const list = [...files].filter(Boolean);
+  if (!list.length) return;
+  for (const file of list) state.invoices.push(makeInvoice(file, source));
+  if (!state.activeId || !activeInvoice()) {
+    state.activeId = state.invoices[0].id;
+    bindActive();
+  }
+  renderInvoices();
+  renderBatch();
+  pump();
 }
 
 function addFiles(files) {
-  for (const file of files) {
-    if (!file) continue;
-    if (!isPdfFile(file) && !(file.type || '').startsWith('image/')) continue;
-    pushImage(file);
-  }
-  renderInvoices();
+  enqueueFiles(files, 'picker');
 }
 
 function renderInvoices() {
   const list = $('#invoiceList');
-  list.innerHTML = state.images.map((im) => {
-    const thumb = im.kind === 'pdf'
+  if (!state.invoices.length) {
+    list.innerHTML = '';
+    $('#readBtn').disabled = true;
+    $('#addHint').textContent = 'لا توجد فواتير بعد';
+    renderWatchStrip();
+    renderBatch();
+    return;
+  }
+
+  list.innerHTML = state.invoices.map((inv, i) => {
+    const thumb = inv.kind === 'pdf'
       ? '<div class="invoice-thumb doc-thumb">PDF</div>'
-      : `<img class="invoice-thumb" src="${im.url}" alt="">`;
-    const extra = im.kind === 'pdf' && im.pages
-      ? ` · ${im.pages} صفحة${im.skipped ? ` — ${im.skipped} مش مقروءة` : ''}`
-      : '';
-    return `
-    <div class="invoice-item" data-id="${im.id}">
+      : (inv.url
+        ? `<img class="invoice-thumb" src="${inv.url}" alt="">`
+        : '<div class="invoice-thumb doc-thumb">IMG</div>');
+    const active = inv.id === state.activeId ? ' active' : '';
+    const bits = [];
+    if (inv.kind === 'pdf' && inv.pages) bits.push(`${inv.pages} صفحة${inv.skipped ? ` — ${inv.skipped} مش مقروءة` : ''}`);
+    if (inv.rows.length) bits.push(`${inv.rows.length} سطر`);
+    if (inv.sent) bits.push(`اتبعتت ✓`);
+    if (!bits.length) bits.push(`${(inv.size / 1024).toFixed(0)} ك.ب`);
+    const wait = inv.waiting && !inv.sent ? '<span class="send-wait">مستنية مراجعة</span>' : '';
+    return `<div class="invoice-item${active}" data-id="${inv.id}">
       ${thumb}
       <div class="invoice-meta">
-        <div class="invoice-name">${escapeHtml(im.name)}</div>
-        <div class="invoice-size">${(im.size / 1024).toFixed(0)} ك.ب${extra}${im.status === 'done' ? ` — ${im.rows} سطر` : ''}</div>
+        <div class="invoice-name">${i + 1}. ${escapeHtml(inv.name)}</div>
+        <div class="invoice-size">${bits.join(' · ')}</div>
       </div>
+      ${wait}
+      <span class="status-chip ${inv.status}">${STATUS_LABEL[inv.status] || inv.status}</span>
       <button class="icon-btn" data-act="remove" aria-label="حذف">✕</button>
     </div>`;
   }).join('');
 
+  list.querySelectorAll('.invoice-item').forEach((node) => {
+    node.addEventListener('click', (e) => {
+      if (e.target.closest('[data-act="remove"]')) return;
+      openInvoice(node.dataset.id);
+    });
+  });
   list.querySelectorAll('[data-act="remove"]').forEach((b) => {
-    b.addEventListener('click', (e) => {
+    b.addEventListener('click', async (e) => {
+      e.stopPropagation();
       const id = e.target.closest('.invoice-item').dataset.id;
-      state.images = state.images.filter((x) => x.id !== id);
+      state.invoices = state.invoices.filter((x) => x.id !== id);
+      if (state.activeId === id) { state.activeId = state.invoices[0] ? state.invoices[0].id : null; bindActive(); }
+      await Invoices.deleteInvoice(id);
       renderInvoices();
+      renderReview();
+      renderExport();
     });
   });
 
-  const n = state.images.length;
-  $('#readBtn').disabled = n === 0;
-  $('#addHint').textContent = n ? `${n} صورة جاهزة` : 'لا توجد صور بعد';
+  $('#readBtn').disabled = !state.invoices.some((i) => i.status === 'queued');
+  $('#addHint').textContent = `${ar(state.invoices.length)} فاتورة — اضغط على أي فاتورة لمراجعتها`;
   renderWatchStrip();
+  renderBatch();
+}
+
+/** «٥ من ٣٠» plus the file being read right now. */
+function renderBatch() {
+  const bar = $('#batchBar');
+  if (!bar) return;
+  const total = state.invoices.length;
+  const finished = state.invoices.filter((i) => i.status !== 'queued' && i.status !== 'reading').length;
+  const current = state.invoices.find((i) => i.status === 'reading');
+  if (!total || (!current && !state.queue.running)) {
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+  const pct = total ? Math.round((finished / total) * 100) : 0;
+  const sent = state.invoices.filter((i) => i.sent).length;
+  const waiting = state.invoices.filter((i) => i.waiting && !i.sent).length;
+  bar.innerHTML = `<div class="batch-line">
+      <strong>${ar(finished)} من ${ar(total)}</strong>
+      <span>${current ? `بقرأ ${escapeHtml(current.name)}` : 'خلصت الدفعة'}</span>
+    </div>
+    <div class="progress"><div class="progress-bar" style="width:${pct}%"></div></div>
+    <div class="batch-sub">${sent ? `اتبعتت ${ar(sent)} للسيستم · ` : ''}${waiting ? `${ar(waiting)} مستنية مراجعة` : ''}</div>`;
 }
 
 /* ------------------------------------------------------------------ step 2 */
@@ -931,7 +1040,8 @@ async function getWorker() {
 
 function setProgressLabel(p) {
   const pct = Math.round((p || 0) * 100);
-  $('#progressLabel').textContent = `${pct}٪`;
+  const el = $('#progressLabel');
+  if (el) el.textContent = `${ar(pct)}٪`;
 }
 
 async function imageToCanvas(file, maxWidth = 2400) {
@@ -979,124 +1089,236 @@ async function preprocess(file) {
   return { canvas, skew };
 }
 
-/* One page at a time, whoever asked for it: the read button, the watched
-   folder, or the camera. Two readers running at once would fight over the
-   single Tesseract worker. */
-let readChain = Promise.resolve();
-
-function enqueueRead(im) {
-  readChain = readChain.then(() => readImageEntry(im)).catch((err) => console.warn('read queue', err));
-  return readChain;
-}
-
-async function readAll() {
-  if (!state.images.length) return;
-  const pending = state.images.filter((im) => im.status !== 'done' && im.status !== 'reading');
-  if (!pending.length) { go(2); $('#toReviewBtn').classList.remove('hidden'); return; }
-  state.busy = true;
-  go(2);
-  $('#toReviewBtn').classList.add('hidden');
-  renderRead();
+/* The queue: one file at a time, never two readers at once. */
+async function pump() {
+  if (state.queue.running) return;
+  state.queue.running = true;
+  renderBatch();
   try {
-    for (const im of pending) await enqueueRead(im);
+    for (;;) {
+      const next = state.invoices.find((i) => i.status === 'queued');
+      if (!next) break;
+      await processInvoice(next);
+      // let the phone paint between invoices
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
   } finally {
-    state.busy = false;
-    persist();
-    renderReview();
-    renderExport();
-    $('#toReviewBtn').classList.remove('hidden');
-    if (!state.rows.length) showToast('مالقاش سطور — جرّب صورة أوضح');
-    scheduleWrite();
+    state.queue.running = false;
+    renderInvoices();
+    renderBatch();
+    renderRead();
+    if (state.activeId) { renderReview(); renderExport(); }
+    const refused = state.invoices.filter((i) => i.refused && !i.refusedToast);
+    if (refused.length) {
+      refused.forEach((i) => { i.refusedToast = true; });
+      showToast(refused.length === 1 ? refused[0].refused : `${ar(refused.length)} صور اترفضت — ${refused[0].refused}`);
+    }
   }
 }
 
-/** Read one file (or one PDF) into the invoice. */
-async function readImageEntry(im) {
-  if (!im || im.status === 'reading' || im.status === 'done') return;
-  im.status = 'reading';
-  im.note = '';
-  renderRead();
+async function processInvoice(inv) {
+  inv.status = 'reading';
+  inv.note = '';
+  renderInvoices();
+  renderBatch();
   try {
-    let added = 0;
-    if (im.kind === 'pdf') {
-      if (!pdfSupported()) throw new Error('pdfjs_missing');
-      const pdf = await openPdf(im.file);
-      // the real page count, not the number of pages we are going to read
-      im.pages = pdf.numPages;
-      im.pagesRead = 0;
-      im.skipped = Math.max(0, pdf.numPages - Math.min(pdf.numPages, pdf.maxPages));
-      try {
-        const last = Math.min(pdf.numPages, pdf.maxPages);
-        if (!last) throw new Error('empty_pdf');
-        for (let n = 1; n <= last; n++) {
-          // one page in memory at a time: render, read, release
-          const canvas = await pdf.renderPage(n);
-          try {
-            added += await readSource({ src: canvas, page: n, pages: pdf.numPages, name: im.name }, im);
-          } finally {
-            releaseCanvas(canvas);
-          }
-          im.pagesRead = n;
-          renderRead();
-          renderRows();
-          updateTotals();
-        }
-      } finally {
-        pdf.destroy();
+    if (inv.kind === 'pdf') await readPdfInvoice(inv);
+    else await readSingleFile(inv);
+    // A scanned page that read as nothing may be a bad crop: try the raw frame
+    // before telling the pharmacist the invoice is empty.
+    if (!inv.rows.length && inv.rawFile) {
+      const before = inv.rows.length;
+      await readSource({ src: inv.rawFile, page: 0, pages: 0, name: inv.name }, inv);
+      if (inv.rows.length > before) {
+        inv.note = 'حدود الصفحة كانت غلط — اتقرأت الصورة الأصلية';
+        inv.usedRaw = true;
       }
-      if (im.skipped) im.note = `اتقرأ ${im.pagesRead} من ${im.pages} صفحة`;
-    } else {
-      added += await readSource({ src: im.file, page: 0, pages: 0, name: im.name }, im);
-      renderRead();
-      renderRows();
-      updateTotals();
     }
-    im.rows = added;
-    resolveAllRows();
-    im.status = added ? 'done' : 'failed';
-    if (!added && !im.note) im.note = 'مالقاش سطور — جرّب صورة أوضح';
-    if (added) scheduleWrite();
+    inv.status = statusOf(inv);
   } catch (err) {
     console.error(err);
-    im.status = 'failed';
-    im.note = err && err.message === 'pdfjs_missing' ? 'قارئ PDF مش محمّل'
+    inv.status = 'failed';
+    inv.note = err && err.message === 'pdfjs_missing' ? 'قارئ PDF مش محمّل'
       : err && err.message === 'empty_pdf' ? 'الملف فاضي'
         : 'تعذّرت القراءة';
   }
-  renderRead();
+  resolveAllRows();
+  computeReconciled(inv);
+  await Invoices.saveInvoice(inv);
+  await maybeAutoSend(inv);
+  if (inv.id === state.activeId) {
+    state.rows = inv.rows;
+    state.invoiceTotal = inv.invoiceTotal || '';
+    renderReview();
+    renderExport();
+  }
   renderInvoices();
-  persist();
+  renderBatch();
+  renderRead();
+}
+
+function statusOf(inv) {
+  if (inv.refused) return 'failed';
+  if (!inv.rows.length) return 'failed';
+  if (inv.skipped) return 'incomplete';
+  if (inv.rows.some((r) => !r.auto)) return 'review';
+  if (inv.rows.some((r) => !evaluateRow(r).valid)) return 'incomplete';
+  return 'done';
+}
+
+async function readSingleFile(inv) {
+  await readSource({ src: inv.file, page: 0, pages: 0, name: inv.name }, inv);
+  if (inv.id === state.activeId) { renderRows(); updateTotals(); }
+}
+
+/** Pages of one PDF are one invoice; each page is rendered, read, released. */
+async function readPdfInvoice(inv) {
+  if (!pdfSupported()) throw new Error('pdfjs_missing');
+  const pdf = await openPdf(inv.file);
+  inv.pages = pdf.numPages;
+  inv.pagesRead = 0;
+  inv.skipped = Math.max(0, pdf.numPages - Math.min(pdf.numPages, pdf.maxPages));
+  try {
+    const last = Math.min(pdf.numPages, pdf.maxPages);
+    if (!last) throw new Error('empty_pdf');
+    for (let n = 1; n <= last; n++) {
+      const canvas = await pdf.renderPage(n);
+      try {
+        await readSource({ src: canvas, page: n, pages: pdf.numPages, name: inv.name }, inv);
+      } finally {
+        releaseCanvas(canvas);
+      }
+      inv.pagesRead = n;
+      if (inv.id === state.activeId) { renderRows(); updateTotals(); }
+      renderBatch();
+    }
+  } finally {
+    pdf.destroy();
+  }
+  if (inv.skipped) inv.note = `اتقرأ ${inv.pagesRead} من ${inv.pages} صفحة`;
 }
 
 /** One page: cloud first when it is allowed, local otherwise. */
-async function readSource(source, im) {
+async function readSource(source, inv) {
+  const push = (row) => { inv.rows.push(row); };
   if (cloudEnabled()) {
     try {
       const res = await extractWithGemini({ file: source.src, apiKey: state.settings.apiKey });
-      for (const r of res.rows) state.rows.push(rowFromStructured(r, source));
-      if (!state.invoiceTotal && res.invoiceTotal) {
-        state.invoiceTotal = String(res.invoiceTotal);
-        $('#invoiceTotal').value = state.invoiceTotal;
+      for (const r of res.rows) push(rowFromStructured(r, source));
+      if (!inv.invoiceTotal && res.invoiceTotal) {
+        inv.invoiceTotal = String(res.invoiceTotal);
+        if (inv.id === state.activeId) {
+          state.invoiceTotal = inv.invoiceTotal;
+          const el = $('#invoiceTotal');
+          if (el) el.value = inv.invoiceTotal;
+        }
       }
-      im.pass = 'gemini';
-      im.words = (im.words || 0) + (res.meta.lines || 0);
-      if (!res.rows.length) im.note = 'السحابة مالقيتش سطور';
+      inv.pass = 'gemini';
+      if (!res.rows.length) inv.note = 'السحابة مالقيتش سطور';
       return res.rows.length;
     } catch (err) {
       console.warn('cloud read failed', err);
-      im.note = cloudErrorText(err);
+      inv.note = cloudErrorText(err);
     }
   }
   const worker = await getWorker();
   const res = await readOne(worker, source.src);
-  for (const r of res.out.rows) state.rows.push(toRow(r, source));
-  im.pass = res.pass;
-  im.words = (im.words || 0) + res.words;
-  if (!state.invoiceTotal && res.out && res.out.invoiceTotal) {
-    state.invoiceTotal = String(res.out.invoiceTotal);
-    $('#invoiceTotal').value = state.invoiceTotal;
+  if (res.refused) {
+    // the rows stay out of the invoice, the review list and the export
+    inv.refused = res.refused;
+    inv.note = res.refused;
+    inv.pass = 'refused';
+    return 0;
+  }
+  for (const r of res.out.rows) push(toRow(r, source));
+  inv.pass = res.pass;
+  if (!inv.invoiceTotal && res.out && res.out.invoiceTotal) {
+    inv.invoiceTotal = String(res.out.invoiceTotal);
+    if (inv.id === state.activeId) state.invoiceTotal = inv.invoiceTotal;
   }
   return res.out.rows.length;
+}
+
+/** Start the queue for everything waiting. */
+async function readAll() {
+  if (!state.invoices.some((i) => i.status === 'queued')) return;
+  go(2);
+  $('#toReviewBtn').classList.add('hidden');
+  await pump();
+  $('#toReviewBtn').classList.remove('hidden');
+  if (!state.rows.length && state.invoices.some((i) => i.rows.length)) {
+    const first = state.invoices.find((i) => i.rows.length);
+    if (first) openInvoice(first.id, { goTo: 0 });
+  }
+}
+
+/** Sum, completeness and the printed total for one invoice. */
+function computeReconciled(inv) {
+  let sum = 0;
+  let incomplete = 0;
+  for (const row of inv.rows) {
+    const e = evaluateRow(row);
+    if (e.valid) sum += e.amount;
+    else incomplete++;
+  }
+  const printed = Number(String(inv.invoiceTotal || '').replace(/[^\d.-]/g, ''));
+  inv.sum = sum;
+  inv.incomplete = incomplete;
+  inv.reconciled = isReconciled(sum, inv.invoiceTotal, {
+    complete: incomplete === 0 && inv.rows.length > 0 && !inv.skipped,
+    rowCount: inv.rows.length,
+  });
+  if (inv.id === state.activeId) state.reconciled = inv.reconciled;
+  return inv.reconciled;
+}
+
+/**
+ * The rule: an invoice goes to the pharmacy system by itself only when every
+ * row was auto-accepted and the lines add up to the printed total. Anything
+ * with an exception waits for him.
+ */
+async function maybeAutoSend(inv) {
+  const allAuto = inv.rows.length > 0 && inv.rows.every((r) => r.auto);
+  const complete = inv.rows.length > 0 && inv.rows.every((r) => evaluateRow(r).valid);
+  const clean = allAuto && complete && !inv.skipped && computeReconciled(inv);
+  if (!clean) {
+    inv.waiting = inv.rows.length > 0;
+    inv.needFolder = false;
+    return false;
+  }
+  if (!state.save.on || !outbox().ready) {
+    inv.waiting = true;
+    inv.needFolder = true;
+    return false;
+  }
+  try {
+    const res = await outbox().write(buildInvoiceCsv(inv), Save.invoiceFileName(new Date(inv.createdAt || Date.now()), state.supplier || ''), { subfolder: 'ready', key: inv.id });
+    if (res.ok) {
+      inv.sent = true;
+      inv.waiting = false;
+      inv.needFolder = false;
+      inv.sentName = `ready/${res.name}`;
+      await Invoices.saveInvoice(inv);
+      setSaveLine(`اتبعتت ${inv.name} — ${res.name}`, 'ok');
+      renderInvoices();
+      renderBatch();
+      return true;
+    }
+  } catch (err) {
+    console.warn('auto send failed', err);
+    inv.waiting = true;
+    setSaveLine('تعذّر الإرسال للمجلد', 'err');
+  }
+  return false;
+}
+
+let sendTimer = null;
+function scheduleSend() {
+  clearTimeout(sendTimer);
+  sendTimer = setTimeout(() => {
+    const inv = activeInvoice();
+    if (inv) maybeAutoSend(inv).then(() => { renderInvoices(); renderBatch(); });
+  }, 900);
 }
 
 async function ocrCanvas(worker, canvas) {
@@ -1115,6 +1337,22 @@ async function ocrCanvas(worker, canvas) {
 
 const usable = (out, words) => out.diagnostics.headerFound && out.rows.length >= 2 && words.length >= 60;
 
+const SMALL_IMAGE = 'الصورة صغيرة — قرّب الكاميرا';
+
+/** Median height of the words the reader actually found, in pixels. */
+function medianGlyphHeight(words) {
+  const heights = words
+    .map((w) => (w.bbox ? w.bbox[3] - w.bbox[1] : 0))
+    .filter((h) => h > 0)
+    .sort((a, b) => a - b);
+  if (!heights.length) return 0;
+  return heights[Math.floor(heights.length / 2)];
+}
+
+/** True when not one row carries a product name — a table read as numbers. */
+const noProductNames = (out) => out.rows.length > 0
+  && out.rows.every((r) => !String((r.fields && r.fields.name && r.fields.name.value) || '').trim());
+
 /**
  * Read one page. The raw pass is tried first and the conditioned pass only
  * when the raw read failed: measured on the accuracy ladder, flat-fielding a
@@ -1124,12 +1362,28 @@ const usable = (out, words) => out.diagnostics.headerFound && out.rows.length >=
 async function readOne(worker, file) {
   const raw = await imageToCanvas(file);
   const doc1 = await ocrCanvas(worker, raw);
+
+  // Refuse a page the local reader cannot actually see, instead of handing the
+  // pharmacist a table of guesses. The cloud reader is never gated like this:
+  // it read 19 rows on the same file.
+  const glyph = medianGlyphHeight(doc1.words);
+  if (glyph < 20) {
+    return { refused: SMALL_IMAGE, out: { rows: [], diagnostics: {} }, words: doc1.words.length, pass: 'refused' };
+  }
+
   const out1 = extractInvoice(doc1, { catalog: state.catalog });
   if (usable(out1, doc1.words)) return { out: out1, words: doc1.words.length, pass: 'raw' };
 
   const { canvas } = await preprocess(file);
   const doc2 = await ocrCanvas(worker, canvas);
   const out2 = extractInvoice(doc2, { catalog: state.catalog });
+
+  // A conditioned pass that finds no header and not a single product name is
+  // not a reading, it is a table of numbers.
+  if (!out2.diagnostics.headerFound && noProductNames(out2)) {
+    return { refused: 'الصورة مش واضحة — صوّرها تاني بإضاءة أحسن', out: { rows: [], diagnostics: {} }, words: doc2.words.length, pass: 'refused' };
+  }
+
   const better = (out2.rows.length > out1.rows.length) ||
     (out2.diagnostics.headerFound && !out1.diagnostics.headerFound);
   return better
@@ -1139,19 +1393,23 @@ async function readOne(worker, file) {
 
 function renderRead() {
   const list = $('#readList');
-  list.innerHTML = state.images.map((im) => {
-    const cls = im.status === 'done' ? 'done' : im.status === 'failed' ? 'failed' : '';
-    const stat = im.status === 'queued' ? 'في الانتظار'
-      : im.status === 'reading' ? 'جاري القراءة…'
-      : im.status === 'failed' ? (im.note || 'فشلت')
-      : `${im.pass === 'gemini' ? 'سحابي' : 'محلي'} · ${im.rows} سطر`;
+  if (!state.invoices.length) {
+    list.innerHTML = '';
+    $('#progressBar').style.width = '0%';
+    $('#progressLabel').textContent = '٠٪';
+    return;
+  }
+  list.innerHTML = state.invoices.map((inv, i) => {
+    const cls = inv.status === 'done' ? 'done' : inv.status === 'failed' ? 'failed' : '';
+    const stat = STATUS_LABEL[inv.status] || inv.status;
+    const detail = inv.rows.length ? ` · ${inv.rows.length} سطر` : (inv.note ? ` · ${inv.note}` : '');
     return `<div class="read-item ${cls}"><span class="dot"></span>
-      <span>${escapeHtml(im.name)}</span><span class="stat">${stat}</span></div>`;
+      <span>${i + 1}. ${escapeHtml(inv.name)}</span><span class="stat">${stat}${detail}</span></div>`;
   }).join('');
-  const doneCount = state.images.filter((i) => i.status === 'done' || i.status === 'failed').length;
-  const pct = state.images.length ? Math.round((doneCount / state.images.length) * 100) : 0;
+  const finished = state.invoices.filter((i) => i.status !== 'queued' && i.status !== 'reading').length;
+  const pct = state.invoices.length ? Math.round((finished / state.invoices.length) * 100) : 0;
   $('#progressBar').style.width = `${pct}%`;
-  $('#progressLabel').textContent = `${pct}٪`;
+  $('#progressLabel').textContent = `${ar(pct)}٪`;
 }
 
 /* ------------------------------------------------------------------ rows */
@@ -1444,10 +1702,17 @@ function updateTotals() {
   // The invoice is reconciled the moment its lines add up to the total printed
   // on the paper. Incomplete lines can never reconcile, however close they look.
   const exceptions = state.rows.filter((r) => !r.auto).length;
-  state.reconciled = isReconciled(sum, state.invoiceTotal, {
-    complete: incomplete === 0 && state.rows.length > 0 && skippedPages() === 0,
-    rowCount: state.rows.length,
-  });
+  const inv = activeInvoice();
+  if (inv) {
+    inv.invoiceTotal = state.invoiceTotal || '';
+    computeReconciled(inv);
+    state.reconciled = inv.reconciled;
+  } else {
+    state.reconciled = isReconciled(sum, state.invoiceTotal, {
+      complete: incomplete === 0 && state.rows.length > 0,
+      rowCount: state.rows.length,
+    });
+  }
   const chip = $('#reconChip');
   if (chip) {
     chip.classList.toggle('hidden', !state.reconciled);
@@ -1472,7 +1737,9 @@ function updateTotals() {
 
 /** Pages of a PDF that the cap left out. Never hidden, never rounded away. */
 function skippedPages() {
-  return state.images.reduce((n, im) => n + (im.kind === 'pdf' ? (im.skipped || 0) : 0), 0);
+  const inv = activeInvoice();
+  if (inv) return inv.skipped || 0;
+  return 0;
 }
 
 function renderTruncation() {
@@ -1484,7 +1751,7 @@ function renderTruncation() {
     el.innerHTML = '';
     return;
   }
-  const total = state.images.filter((im) => im.kind === 'pdf').reduce((n, im) => n + (im.pages || 0), 0);
+  const total = activeInvoice() ? (activeInvoice().pages || 0) : 0;
   const read = Math.max(0, total - missing);
   el.className = 'decision-banner bad';
   el.innerHTML = `<strong>الفاتورة ناقصة — اتقرت ${read} من ${total} صفحة</strong>
@@ -1728,6 +1995,14 @@ function renderLicChip() {
 }
 
 function persist() {
+  const inv = activeInvoice();
+  if (inv) {
+    inv.invoiceTotal = state.invoiceTotal || '';
+    computeReconciled(inv);
+    inv.status = statusOf(inv);
+    Invoices.saveInvoice(inv);
+    scheduleSend();
+  }
   Store.saveDraft({
     rows: state.rows,
     invoiceTotal: state.invoiceTotal,
@@ -1737,11 +2012,13 @@ function persist() {
 
 function resetAll() {
   if (!confirm('تبدأ فاتورة جديدة؟ السطور الحالية هتتمسح.')) return;
-  state.images = [];
+  state.invoices = [];
+  state.activeId = null;
   state.rows = [];
   state.invoiceTotal = '';
-  outbox().reset(); // a new invoice is a new file
+  outbox().resetAll(); // a new batch is a new set of files
   Store.clearDraft();
+  Invoices.clearInvoices();
   renderAll();
   go(1);
 }
