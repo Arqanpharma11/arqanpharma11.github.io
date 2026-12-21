@@ -12,7 +12,7 @@
 
 /** Tried in order; the first that the API accepts wins. Google retires model
  *  names, and a 404 here must not take the whole reader down. */
-export const MODEL_FALLBACKS = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
+export const MODEL_FALLBACKS = ['gemini-3.1-flash-lite', 'gemini-flash-latest', 'gemini-2.5-flash'];
 export const DEFAULT_MODEL = MODEL_FALLBACKS[0];
 export const ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models';
 

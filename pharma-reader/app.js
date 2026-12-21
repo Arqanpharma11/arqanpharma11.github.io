@@ -75,6 +75,21 @@ async function boot() {
   const settings = Store.loadSettings();
   if (settings) state.settings = { ...state.settings, ...settings };
 
+  // A setup link can carry the key in its fragment (#k=...). A fragment is never
+  // sent to the server, so the key stays out of the published app; it is saved
+  // on this device and stripped from the address bar.
+  try {
+    const m = /[#&]k=([^&]+)/.exec(location.hash || '');
+    if (m) {
+      const k = decodeURIComponent(m[1]).trim();
+      if (k) {
+        state.settings.apiKey = k;
+        Store.saveSettings(state.settings);
+        history.replaceState(null, '', location.pathname + location.search);
+      }
+    }
+  } catch {}
+
   wireUi();
   await refreshLicense();
 }
