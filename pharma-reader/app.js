@@ -155,6 +155,42 @@ async function boot() {
   initPc().catch((err) => console.warn('pc init', err));
 }
 
+/**
+ * «كود التفعيل»: the code this device is running on, so he can find it again
+ * without digging. Read from storage as stored; not re-checked, not logged.
+ */
+function renderLicCode() {
+  const row = $('#licCodeRow');
+  if (!row) return;
+  let code = '';
+  try { code = localStorage.getItem('pr.license') || ''; } catch { code = ''; }
+  row.classList.toggle('hidden', !code);
+  const box = $('#licCodeValue');
+  if (box) box.textContent = code ? `${code.slice(0, 22)}…${code.slice(-10)}` : '';
+}
+
+async function copyLicCode() {
+  let code = '';
+  try { code = localStorage.getItem('pr.license') || ''; } catch { code = ''; }
+  if (!code) return;
+  let ok = false;
+  try { await navigator.clipboard.writeText(code); ok = true; } catch { ok = false; }
+  if (!ok) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = code;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      ok = document.execCommand('copy');
+      ta.remove();
+    } catch { ok = false; }
+  }
+  showToast(ok ? 'اتنسخ كود التفعيل' : 'مقدرتش أنسخ — جرّب تاني');
+}
+
 /** The installed app has to open with no network, so the shell is cached. */
 function registerServiceWorker() {
   if (!('serviceWorker' in navigator)) return;
@@ -276,6 +312,9 @@ function wireUi() {
   });
   $('#mergeBtn').addEventListener('click', mergeAllReadInvoices);
   $('#pcPushBtn').addEventListener('click', pcPush);
+  $('#licCodeCopy').addEventListener('click', copyLicCode);
+  $('#pcAddrSave').addEventListener('click', savePcAddrFromInput);
+  $('#pcAddrInput').addEventListener('blur', () => renderPcAddr());
   $('#pcSheetClose').addEventListener('click', () => $('#pcSheet').classList.add('hidden'));
   $('#pcSheet').addEventListener('click', (e) => { if (e.target.id === 'pcSheet') $('#pcSheet').classList.add('hidden'); });
   $('#pcOpenBtn').addEventListener('click', openPcAddr);
@@ -385,6 +424,8 @@ function openSettings() {
 }
 
 function renderSettings() {
+  renderLicCode();
+  renderPcAddr();
   const combine = $('#combineToggle');
   if (combine) combine.checked = !!state.settings.combine;
   const reader = state.settings.reader || 'auto';
@@ -2360,6 +2401,16 @@ function buildClipboardTsv() {
 }
 
 async function copyForSystem() {
+  // Served by the PC: nothing to do here, the send button is the real one.
+  // Served from anywhere else with an address stored: the invoice goes to the
+  // PC through the popup, and the clipboard is not touched.
+  if (!onLanPage()) {
+    if (!state.rows.length) { showToast('لا توجد سطور'); return; }
+    if (savedPcAddr() && sendToPcViaPopup(activeInvoice())) return;
+    showToast('مفيش عنوان كمبيوتر — اكتبه في الإعدادات');
+    showPcSheet();
+    return;
+  }
   if (!state.rows.length) { showToast('لا توجد سطور للنسخ'); return; }
   const text = buildClipboardTsv();
   let ok = false;
@@ -2385,7 +2436,6 @@ async function copyForSystem() {
     showToast(onLanPage()
       ? 'اتنسخ على الموبايل بس — للكمبيوتر دوس «ابعت للكمبيوتر»'
       : 'اتنسخ على الموبايل — الكمبيوتر مش هيشوفه كده');
-    if (!onLanPage()) showPcSheet();
     return;
   }
   showToast(ok ? `اتنسخ للسيستم — ${state.rows.length} سطر` : 'مقدرتش أنسخ — جرّب تاني');
@@ -2590,23 +2640,131 @@ async function initPc() {
   startPcPanel();
 }
 
+/**
+ * «عنوان الكمبيوتر»: typed once, stored, shown back normalised. The app posts
+ * to it through a small popup page on the PC, because a page served over https
+ * cannot fetch an http address but may navigate to one.
+ */
+const PC_ADDR_KEY = 'pr.pcaddr';
+
+function savedPcAddr() {
+  try { return localStorage.getItem(PC_ADDR_KEY) || ''; } catch { return ''; }
+}
+
+function savePcAddr(addr) {
+  try { localStorage.setItem(PC_ADDR_KEY, addr); } catch {}
+}
+
+/** Accepts 10.79.28.199:8787, with or without http://, slash or path. */
+function normalizePcAddr(raw) {
+  let s = String(raw || '').trim().replace(/\s+/g, '');
+  if (!s) return '';
+  if (!/^https?:\/\//i.test(s)) s = `http://${s}`;
+  let u;
+  try { u = new URL(s); } catch { return ''; }
+  if (!u.hostname || !u.hostname.includes('.')) return '';
+  if (!u.port) u.port = '8787';
+  if (!u.pathname.endsWith('/')) u.pathname = `${u.pathname}/`;
+  return u.href;
+}
+
+function pcAddrLine(text, kind = '') {
+  const el = $('#pcAddrLine');
+  if (el) {
+    el.textContent = text || '';
+    el.classList.toggle('err', kind === 'err');
+  }
+  const sheetLine = $('#pcSheetLine');
+  if (sheetLine) sheetLine.textContent = text || '';
+}
+
+function renderPcAddr() {
+  const input = $('#pcAddrInput');
+  if (!input) return;
+  const saved = savedPcAddr();
+  if (document.activeElement !== input) input.value = saved ? saved.replace(/^https?:\/\//, '').replace(/\/$/, '') : '';
+  pcAddrLine(saved ? `العنوان المحفوظ: ${saved}` : 'مفيش عنوان محفوظ — الفاتورة تروح للكمبيوتر بعد ما تكتبه');
+}
+
+function savePcAddrFromInput() {
+  const raw = ($('#pcAddrInput').value || '').trim() || ($('#pcAddr').value || '').trim();
+  const url = normalizePcAddr(raw);
+  if (!url) {
+    pcAddrLine('العنوان مش مفهوم — اكتبه زي 192.168.1.5:8787', 'err');
+    return '';
+  }
+  savePcAddr(url);
+  renderPcAddr();
+  pcAddrLine(`اتحفظ: ${url}`);
+  return url;
+}
+
+/** base64url of the UTF-8 bytes: safe in a fragment, no escaping to get wrong. */
+function b64urlOf(text) {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/**
+ * The invoice goes to the PC through a popup page served by the PC itself: the
+ * payload rides in the fragment, which no server ever sees, and the popup POSTs
+ * it to /upload on its own origin. Only its word counts as success.
+ */
+function pcPayload(inv) {
+  return {
+    file: Save.invoiceFileName(new Date(inv && inv.createdAt ? inv.createdAt : Date.now()), state.supplier || ''),
+    sentAt: new Date().toISOString(),
+    total: pcTotal(inv),
+    rows: pcRows(inv),
+    csv: pcCsv(inv),
+  };
+}
+
+function sendToPcViaPopup(inv) {
+  const base = savedPcAddr();
+  if (!base) return false;
+  let url;
+  try { url = new URL('recv', base).href; } catch { return false; }
+  let payload = '';
+  try { payload = b64urlOf(JSON.stringify(pcPayload(inv))); } catch { return false; }
+  const popup = window.open(`${url}#${payload}`, 'prrecv', 'width=420,height=300');
+  if (!popup) {
+    showToast('المتصفح منع النافذة — اسمح بالنوافذ المنبثقة وجرب تاني');
+    return true;
+  }
+  const started = Date.now();
+  const done = (ok, detail) => {
+    window.removeEventListener('message', onMsg);
+    clearInterval(guard);
+    if (ok) showToast(`اتبعتت للكمبيوتر — ${state.rows.length} سطر`);
+    else showToast(detail || 'الكمبيوتر مردّش — اتأكد من العنوان');
+  };
+  const onMsg = (e) => {
+    if (!e.data || e.data.type !== 'pr-recv') return;
+    done(!!e.data.ok, e.data.error);
+    try { popup.close(); } catch {}
+  };
+  window.addEventListener('message', onMsg);
+  const guard = setInterval(() => {
+    if (Date.now() - started > 15000) done(false, 'مفيش رد من الكمبيوتر — اتأكد إن العنوان صح وإنه شغال');
+  }, 1000);
+  return true;
+}
+
 /* The copy button is honest about where the text went. */
 function showPcSheet() {
   const sheet = $('#pcSheet');
   if (!sheet) return;
-  const saved = (() => { try { return localStorage.getItem('pr.pcaddr') || ''; } catch { return ''; } })();
-  $('#pcAddr').value = saved;
+  $('#pcAddr').value = savedPcAddr().replace(/^https?:\/\//, '').replace(/\/$/, '');
+  $('#pcSheetLine').textContent = '';
   sheet.classList.remove('hidden');
 }
 
 function openPcAddr() {
-  const raw = ($('#pcAddr').value || '').trim();
-  if (!raw) return;
-  let addr = raw;
-  if (!/^https?:\/\//i.test(addr)) addr = `http://${addr}`;
-  if (!/:\d+/.test(addr)) addr = addr.replace(/\/$/, '') + ':8787/';
-  try { localStorage.setItem('pr.pcaddr', addr); } catch {}
-  location.href = addr;
+  if (!savePcAddrFromInput()) return;
+  $('#pcSheet').classList.add('hidden');
 }
 
 /** Rows only, comma-delimited: the watcher pastes every line it reads. */
@@ -2660,13 +2818,7 @@ async function sendToPc() {
       const res = await fetch('/upload', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          file: Save.invoiceFileName(new Date(inv && inv.createdAt ? inv.createdAt : Date.now()), state.supplier || ''),
-          sentAt: new Date().toISOString(),
-          total: pcTotal(inv),
-          rows: pcRows(inv),
-          csv,
-        }),
+        body: JSON.stringify(pcPayload(inv)),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.ok) {
