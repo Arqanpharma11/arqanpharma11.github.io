@@ -12,7 +12,7 @@
  * pharmacist is offline the cloud reader fails fast and the local reader runs.
  */
 
-const VERSION = 'pr-v1.0.0';
+const VERSION = 'pr-v1.0.1';
 const CACHE = `pharma-reader-${VERSION}`;
 const SHELL = './index.html';
 
