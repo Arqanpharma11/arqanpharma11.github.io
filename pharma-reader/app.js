@@ -2420,7 +2420,9 @@ function onLanPage() {
  * coming from the server proves nothing about the signature.
  */
 async function adoptPcLicense() {
-  if (onPcPage() || !onLanPage()) return;
+  // The PC's own page opens too (run.cmd starts it), so it takes the code the
+  // same way: nobody types one, on the PC or on the phone.
+  if (!onLanPage()) return;
   try { if (localStorage.getItem('pr.license')) return; } catch { return; }
   try {
     const res = await fetch('/license', { cache: 'no-store' });
