@@ -65,6 +65,8 @@ function plain(inv) {
     needFolder: !!inv.needFolder,
     note: inv.note || '',
     source: inv.source || '',
+    combined: !!inv.combined,
+    mergedFrom: Array.isArray(inv.mergedFrom) ? inv.mergedFrom : [],
     createdAt: inv.createdAt || Date.now(),
     updatedAt: Date.now(),
   };
